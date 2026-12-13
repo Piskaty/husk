@@ -21,6 +21,7 @@ public struct ScanConfiguration: Sendable {
     public var runGitStatusProcess: Bool
     /// Minimum `.git/objects` size in bytes to suggest `git gc --prune=now` (default: 60 MB).
     public var gitGCMinimumBytes: Int64
+    public var excludedPaths: [String]
     public var now: Date
 
     public init(
@@ -31,6 +32,7 @@ public struct ScanConfiguration: Sendable {
         activeShieldWindowDays: Int = 7,
         runGitStatusProcess: Bool = true,
         gitGCMinimumBytes: Int64 = 60 * 1024 * 1024,
+        excludedPaths: [String] = [],
         now: Date = Date()
     ) {
         self.workspaceRoots = workspaceRoots.map(\.standardizedFileURL)
@@ -40,11 +42,13 @@ public struct ScanConfiguration: Sendable {
         self.activeShieldWindowDays = activeShieldWindowDays
         self.runGitStatusProcess = runGitStatusProcess
         self.gitGCMinimumBytes = gitGCMinimumBytes
+        self.excludedPaths = excludedPaths
         self.now = now
     }
 }
 
 public struct DirectoryMetrics: Sendable {
+    var inspection = FileInspection()
     public let allocatedBytes: Int64
     public let fileCount: Int
     public let latestModificationDate: Date
@@ -65,6 +69,7 @@ public struct APFSBlockScanner: Sendable {
 
     public func scan(
         configuration: ScanConfiguration,
+        onSkip: (@Sendable (String) -> Void)? = nil,
         onProgress: (@Sendable (ScanProgressUpdate) -> Void)? = nil
     ) async -> [CleanupItem] {
         let gitCache = GitInspectionCache()
@@ -78,10 +83,17 @@ public struct APFSBlockScanner: Sendable {
         var projectCandidates: [(artifactURL: URL, projectDir: URL, workspaceRoot: URL, rule: ProjectArtifactRule)] = []
         var gitRepoCandidates: [(gitObjectsURL: URL, repoDir: URL, workspaceRoot: URL)] = []
 
+        let exclusions = PathExclusions(configuration.excludedPaths)
         for root in configuration.workspaceRoots {
+            guard !Task.isCancelled else { return [] }
+            guard !exclusions.contains(root) else { continue }
+            guard !inspector.isForbiddenPath(root), SafetyInspector.pathComponentError(for: root) == nil else {
+                onSkip?(root.path)
+                continue
+            }
             let discovered = discoverProjectCandidates(
                 in: root,
-                maxDepth: configuration.maxWorkspaceDepth
+                maxDepth: configuration.maxWorkspaceDepth, exclusions: exclusions, onSkip: onSkip
             )
             projectCandidates.append(contentsOf: discovered.artifacts)
             gitRepoCandidates.append(contentsOf: discovered.gitRepos)
@@ -89,19 +101,32 @@ public struct APFSBlockScanner: Sendable {
 
         var fixedCandidates: [(targetURL: URL, displayTitle: String, rule: FixedCacheRule)] = []
         if configuration.includeGlobalCaches {
-            fixedCandidates = discoverFixedCacheCandidates(homeDirectory: configuration.homeDirectory)
+            fixedCandidates = discoverFixedCacheCandidates(homeDirectory: configuration.homeDirectory, exclusions: exclusions, onSkip: onSkip)
         }
 
         // 2. Measure APFS disk block usage & inspect project safety concurrently
         var results: [CleanupItem] = []
         var totalBytes: Int64 = 0
 
+        func accept(_ item: CleanupItem?) {
+            guard let item else { return }
+            results.append(item)
+            if !item.actionKind.isToolCommand { totalBytes += item.allocatedSizeBytes }
+            onProgress?(.init(currentPath: item.projectName, discoveredCount: results.count,
+                              totalAllocatedBytes: totalBytes))
+        }
         await withTaskGroup(of: CleanupItem?.self) { group in
+            var pending = 0
             for candidate in projectCandidates {
+                if Task.isCancelled { break }
+                if pending >= 6 { accept(await group.next() ?? nil) } else { pending += 1 }
                 group.addTask {
-                    guard !Task.isCancelled,
-                          SafetyInspector.projectArtifactTreeError(for: candidate.artifactURL) == nil else { return nil }
+                    guard !Task.isCancelled, !exclusions.overlaps(candidate.artifactURL),
+                          case .success = inspector.validateDeletionTarget(candidate.artifactURL, allowedWorkspaceRoots: configuration.workspaceRoots),
+                          SafetyInspector.projectArtifactTreeError(for: candidate.artifactURL) == nil,
+                          !configuration.runGitStatusProcess || SafetyInspector.hasNoTrackedContents(candidate.artifactURL) else { return nil }
                     let metrics = Self.measureDirectory(at: candidate.artifactURL)
+                    guard metrics.inspection.complete else { onSkip?(candidate.artifactURL.path); return nil }
                     guard metrics.allocatedBytes > 0 else { return nil }
 
                     let protection = await inspector.inspectProjectProtection(
@@ -140,16 +165,18 @@ public struct APFSBlockScanner: Sendable {
                         regenerateHint: candidate.rule.regenerateHint,
                         rebuildCommand: rebuildCommand,
                         actionKind: .filesystem
-                    )
+                    ).measured(metrics)
                 }
             }
 
             // Native Tool Subcommand Cleaner 1: Bloated Git Object Packfiles (`git gc --prune=now`)
             for gitCandidate in gitRepoCandidates {
+                if Task.isCancelled { break }
+                if pending >= 6 { accept(await group.next() ?? nil) } else { pending += 1 }
                 group.addTask {
                     guard !Task.isCancelled else { return nil }
                     let metrics = Self.measureDirectory(at: gitCandidate.gitObjectsURL)
-                    guard metrics.allocatedBytes >= configuration.gitGCMinimumBytes else { return nil }
+                    guard metrics.inspection.complete, metrics.allocatedBytes >= configuration.gitGCMinimumBytes else { return nil }
 
                     let protection = await inspector.inspectProjectProtection(
                         projectDirectory: gitCandidate.repoDir,
@@ -179,21 +206,26 @@ public struct APFSBlockScanner: Sendable {
                         fileCount: metrics.fileCount,
                         lastModified: metrics.latestModificationDate,
                         protection: protection,
-                        regenerateHint: "Compacts git packfiles safely via 'git gc --prune=now'",
+                        regenerateHint: "Repacks this repository and immediately prunes unreachable objects. Close other Git clients first.",
                         rebuildCommand: nil,
                         actionKind: .toolCommand(
                             executable: "/usr/bin/git",
                             arguments: ["-C", gitCandidate.repoDir.path, "gc", "--prune=now", "--quiet"],
                             displayCommand: "git gc --prune=now"
                         )
-                    )
+                    ).measured(metrics)
                 }
             }
 
             for fixed in fixedCandidates {
+                if Task.isCancelled { break }
+                if pending >= 6 { accept(await group.next() ?? nil) } else { pending += 1 }
                 group.addTask {
                     guard !Task.isCancelled else { return nil }
+                    guard !exclusions.overlaps(fixed.targetURL),
+                          case .success = inspector.validateDeletionTarget(fixed.targetURL, allowedWorkspaceRoots: configuration.workspaceRoots) else { return nil }
                     let metrics = Self.measureDirectory(at: fixed.targetURL)
+                    guard metrics.inspection.complete else { onSkip?(fixed.targetURL.path); return nil }
                     guard metrics.allocatedBytes > 0 else { return nil }
 
                     let daysOld = max(0, Int(configuration.now.timeIntervalSince(metrics.latestModificationDate) / 86_400.0))
@@ -231,15 +263,17 @@ public struct APFSBlockScanner: Sendable {
                         fileCount: metrics.fileCount,
                         lastModified: metrics.latestModificationDate,
                         protection: protection,
-                        regenerateHint: fixed.rule.regenerateHint,
+                        regenerateHint: actionKind.isToolCommand
+                            ? "Runs Homebrew cleanup across the installation, including old versions and cached downloads."
+                            : fixed.rule.regenerateHint,
                         rebuildCommand: nil,
                         actionKind: actionKind
-                    )
+                    ).measured(metrics)
                 }
             }
 
             // Native Tool Subcommand Cleaner 3: Unavailable iOS Simulators (`xcrun simctl delete unavailable`)
-            if configuration.includeGlobalCaches {
+            if configuration.includeGlobalCaches && exclusions.isEmpty {
                 group.addTask {
                     guard !Task.isCancelled else { return nil }
                     return Self.discoverUnavailableSimulatorsItem(
@@ -250,24 +284,16 @@ public struct APFSBlockScanner: Sendable {
                 }
             }
 
-            for await maybeItem in group {
-                guard let item = maybeItem else { continue }
-                results.append(item)
-                totalBytes += item.allocatedSizeBytes
-                onProgress?(
-                    ScanProgressUpdate(
-                        currentPath: item.displayPath,
-                        discoveredCount: results.count,
-                        totalAllocatedBytes: totalBytes
-                    )
-                )
-            }
+            for await item in group { accept(item) }
         }
 
         // 3. Discover Linked Git Worktrees across all discovered main repositories
         var worktreeItems: [CleanupItem] = []
         await withTaskGroup(of: [CleanupItem].self) { group in
+            var pending = 0
             for gitCandidate in gitRepoCandidates {
+                if Task.isCancelled { break }
+                if pending >= 4 { worktreeItems += await group.next() ?? [] } else { pending += 1 }
                 group.addTask {
                     guard !Task.isCancelled else { return [] }
                     return GitWorktreeInspector.discoverLinkedWorktrees(
@@ -275,7 +301,7 @@ public struct APFSBlockScanner: Sendable {
                         workspaceRoot: gitCandidate.workspaceRoot,
                         homeDirectory: configuration.homeDirectory,
                         activeShieldWindowDays: configuration.activeShieldWindowDays,
-                        now: configuration.now
+                        now: configuration.now, exclusions: exclusions
                     )
                 }
             }
@@ -292,7 +318,7 @@ public struct APFSBlockScanner: Sendable {
             .sorted { $0.allocatedSizeBytes > $1.allocatedSizeBytes }
         if let latest = worktrees.last, !Task.isCancelled {
             onProgress?(ScanProgressUpdate(currentPath: latest.displayPath, discoveredCount: grouped.count,
-                                          totalAllocatedBytes: grouped.reduce(0) { $0 + $1.allocatedSizeBytes }))
+                                          totalAllocatedBytes: CleanupItem.total(grouped)))
         }
         return grouped
     }
@@ -344,7 +370,7 @@ public struct APFSBlockScanner: Sendable {
 
     private func discoverProjectCandidates(
         in workspaceRoot: URL,
-        maxDepth: Int
+        maxDepth: Int, exclusions: PathExclusions, onSkip: (@Sendable (String) -> Void)?
     ) -> (
         artifacts: [(artifactURL: URL, projectDir: URL, workspaceRoot: URL, rule: ProjectArtifactRule)],
         gitRepos: [(gitObjectsURL: URL, repoDir: URL, workspaceRoot: URL)]
@@ -357,8 +383,10 @@ public struct APFSBlockScanner: Sendable {
         var gitRepos: [(gitObjectsURL: URL, repoDir: URL, workspaceRoot: URL)] = []
         var queue: [(url: URL, depth: Int)] = [(rootURL, 0)]
 
-        while !queue.isEmpty {
-            let current = queue.removeFirst()
+        var cursor = 0
+        while cursor < queue.count && !Task.isCancelled {
+            let current = queue[cursor]
+            cursor += 1
             if current.depth >= maxDepth {
                 continue
             }
@@ -368,10 +396,13 @@ public struct APFSBlockScanner: Sendable {
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsPackageDescendants]
             ) else {
+                onSkip?(current.url.path)
                 continue
             }
 
             for childURL in childURLs {
+                if Task.isCancelled { break }
+                if exclusions.contains(childURL) { continue }
                 let name = childURL.lastPathComponent
                 if name == ".DS_Store" {
                     continue
@@ -384,7 +415,7 @@ public struct APFSBlockScanner: Sendable {
                 if name == ".git" {
                     let objectsURL = childURL.appendingPathComponent("objects", isDirectory: true).standardizedFileURL
                     var isDir: ObjCBool = false
-                    if fm.fileExists(atPath: objectsURL.path, isDirectory: &isDir), isDir.boolValue {
+                    if !exclusions.overlaps(objectsURL), SafetyInspector.pathComponentError(for: objectsURL) == nil, fm.fileExists(atPath: objectsURL.path, isDirectory: &isDir), isDir.boolValue {
                         gitRepos.append((
                             gitObjectsURL: objectsURL,
                             repoDir: current.url.standardizedFileURL,
@@ -431,13 +462,15 @@ public struct APFSBlockScanner: Sendable {
     }
 
     private func discoverFixedCacheCandidates(
-        homeDirectory: URL
+        homeDirectory: URL, exclusions: PathExclusions, onSkip: (@Sendable (String) -> Void)?
     ) -> [(targetURL: URL, displayTitle: String, rule: FixedCacheRule)] {
         let fm = FileManager.default
         var results: [(targetURL: URL, displayTitle: String, rule: FixedCacheRule)] = []
 
         for rule in CleanupRuleRegistry.fixedCacheRules {
             let baseURL = homeDirectory.appendingPathComponent(rule.relativePathFromHome).standardizedFileURL
+            guard !Task.isCancelled, !exclusions.contains(baseURL),
+                  SafetyInspector.pathComponentError(for: baseURL) == nil else { continue }
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: baseURL.path, isDirectory: &isDir), isDir.boolValue else {
                 continue
@@ -452,10 +485,12 @@ public struct APFSBlockScanner: Sendable {
                     includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                     options: []
                 ) else {
+                    onSkip?(baseURL.path)
                     continue
                 }
 
                 for child in children {
+                    if exclusions.overlaps(child) || rule.ignoredChildNames.contains(child.lastPathComponent) { continue }
                     let childName = child.lastPathComponent
                     if childName == ".DS_Store" || SafetyInspector.isSymbolicLink(at: child) {
                         continue
@@ -481,7 +516,21 @@ public struct APFSBlockScanner: Sendable {
 
     // MARK: - Unavailable iOS Simulators Detector
 
-    private static func discoverUnavailableSimulatorsItem(
+    static func unavailableDevices(in data: Data) -> [String] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let runtimes = json["devices"] as? [String: [[String: Any]]] else { return [] }
+        var identifiers = Set<String>()
+        for devices in runtimes.values {
+            for device in devices {
+                guard device["isAvailable"] as? Bool == false,
+                      let raw = device["udid"] as? String, let id = UUID(uuidString: raw) else { continue }
+                identifiers.insert(id.uuidString)
+            }
+        }
+        return identifiers.sorted()
+    }
+
+    static func discoverUnavailableSimulatorsItem(
         homeDirectory: URL,
         activeShieldWindowDays: Int,
         now: Date
@@ -489,50 +538,19 @@ public struct APFSBlockScanner: Sendable {
         let devicesDir = homeDirectory.appendingPathComponent("Library/Developer/CoreSimulator/Devices", isDirectory: true).standardizedFileURL
         let fm = FileManager.default
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: devicesDir.path, isDirectory: &isDir), isDir.boolValue else {
+        guard SafetyInspector.pathComponentError(for: devicesDir) == nil,
+              fm.fileExists(atPath: devicesDir.path, isDirectory: &isDir), isDir.boolValue else {
             return nil
         }
         guard fm.isExecutableFile(atPath: "/usr/bin/xcrun") else {
             return nil
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        process.arguments = ["simctl", "list", "devices", "unavailable", "-j"]
-        let outPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = Pipe()
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        let deadline = Date().addingTimeInterval(2.0)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        if process.isRunning {
-            process.terminate()
-            return nil
-        }
-        guard process.terminationStatus == 0 else { return nil }
-
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let devicesByRuntime = json["devices"] as? [String: [[String: Any]]] else {
-            return nil
-        }
-
-        var unavailableUDIDs: [String] = []
-        for (_, deviceList) in devicesByRuntime {
-            for device in deviceList {
-                if let udid = device["udid"] as? String {
-                    unavailableUDIDs.append(udid)
-                }
-            }
-        }
+        guard let output = try? CommandRunner.run("/usr/bin/xcrun",
+            arguments: ["simctl", "list", "devices", "unavailable", "-j"], timeout: 3, captureOutput: true)
+        else { return nil }
+        let data = Data(output.utf8)
+        let unavailableUDIDs = unavailableDevices(in: data)
         guard !unavailableUDIDs.isEmpty else { return nil }
 
         var totalBytes: Int64 = 0
@@ -542,6 +560,7 @@ public struct APFSBlockScanner: Sendable {
         for udid in unavailableUDIDs {
             let udidURL = devicesDir.appendingPathComponent(udid, isDirectory: true)
             let metrics = measureDirectory(at: udidURL)
+            guard metrics.inspection.complete else { return nil }
             totalBytes += metrics.allocatedBytes
             totalFiles += metrics.fileCount
             if metrics.latestModificationDate > latestDate {
@@ -572,12 +591,12 @@ public struct APFSBlockScanner: Sendable {
                 hasActiveProcess: false,
                 activeShieldWindowDays: activeShieldWindowDays
             ),
-            regenerateHint: "Removes dead simulator instances via 'xcrun simctl delete unavailable'",
+            regenerateHint: "Removes only the listed unavailable simulator devices and their local data.",
             rebuildCommand: nil,
             actionKind: .toolCommand(
                 executable: "/usr/bin/xcrun",
-                arguments: ["simctl", "delete", "unavailable"],
-                displayCommand: "xcrun simctl delete unavailable"
+                arguments: ["simctl", "delete"] + unavailableUDIDs,
+                displayCommand: "xcrun simctl delete " + unavailableUDIDs.joined(separator: " ")
             )
         )
     }
@@ -591,8 +610,9 @@ public struct APFSBlockScanner: Sendable {
 
     public static func measureDirectory(at directoryURL: URL) -> DirectoryMetrics {
         let fm = FileManager.default
-        guard !SafetyInspector.isSymbolicLink(at: directoryURL) else {
-            return DirectoryMetrics(allocatedBytes: 0, fileCount: 0, latestModificationDate: .distantPast)
+        var inspection = FileInspection()
+        guard SafetyInspector.pathComponentError(for: directoryURL) == nil, inspection.inspect(directoryURL) else {
+            return DirectoryMetrics(inspection: .init(complete: false), allocatedBytes: 0, fileCount: 0, latestModificationDate: .distantPast)
         }
 
         let fallbackModDate: Date = (try? fm.attributesOfItem(atPath: directoryURL.path)[.modificationDate] as? Date) ?? Date()
@@ -600,11 +620,11 @@ public struct APFSBlockScanner: Sendable {
 
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: directoryURL.path, isDirectory: &isDir) else {
-            return DirectoryMetrics(allocatedBytes: 0, fileCount: 0, latestModificationDate: fallbackModDate)
+            return DirectoryMetrics(inspection: .init(complete: false), allocatedBytes: 0, fileCount: 0, latestModificationDate: fallbackModDate)
         }
         if !isDir.boolValue {
             let size = singleFileAllocatedBytes(at: directoryURL)
-            return DirectoryMetrics(allocatedBytes: size, fileCount: 1, latestModificationDate: fallbackModDate)
+            return DirectoryMetrics(inspection: inspection, allocatedBytes: size, fileCount: 1, latestModificationDate: fallbackModDate)
         }
 
         let keys: [URLResourceKey] = [
@@ -618,27 +638,25 @@ public struct APFSBlockScanner: Sendable {
             .fileResourceIdentifierKey
         ]
 
+        var failed = false
         guard let enumerator = fm.enumerator(
             at: directoryURL,
             includingPropertiesForKeys: keys,
             options: [],
-            errorHandler: { _, _ in true }
+            errorHandler: { _, _ in failed = true; return false }
         ) else {
-            return DirectoryMetrics(allocatedBytes: 0, fileCount: 0, latestModificationDate: fallbackModDate)
+            return DirectoryMetrics(inspection: .init(complete: false), allocatedBytes: 0, fileCount: 0, latestModificationDate: fallbackModDate)
         }
 
         var totalBytes: Int64 = 0
         var fileCount: Int = 0
-        var seenHardLinkIDs: Set<Data> = []
+        let resources = Set(keys)
 
         for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)) else {
-                continue
-            }
-
-            if values.isSymbolicLink == true {
-                enumerator.skipDescendants()
-                continue
+            guard !Task.isCancelled, inspection.inspect(fileURL),
+                  let values = try? fileURL.resourceValues(forKeys: resources) else {
+                failed = true
+                break
             }
 
             guard values.isRegularFile == true else {
@@ -649,26 +667,24 @@ public struct APFSBlockScanner: Sendable {
                 latestModDate = mtime
             }
 
-            if let linkCount = values.linkCount, linkCount > 1,
-               let resourceID = values.fileResourceIdentifier as? Data {
-                if seenHardLinkIDs.contains(resourceID) {
-                    fileCount += 1
-                    continue
-                }
-                seenHardLinkIDs.insert(resourceID)
-            }
-
             let allocated = values.totalFileAllocatedSize
                 ?? values.fileAllocatedSize
                 ?? values.fileSize
                 ?? 0
 
-            totalBytes += Int64(allocated)
             fileCount += 1
+            if (values.linkCount ?? 1) > 1 {
+                var info = stat()
+                guard lstat(fileURL.path, &info) == 0 else { failed = true; break }
+                let key = "\(info.st_dev):\(info.st_ino)"
+                if inspection.linkedFiles.updateValue(Int64(allocated), forKey: key) != nil { continue }
+            }
+            totalBytes += Int64(allocated)
         }
 
+        if failed { inspection.complete = false }
         return DirectoryMetrics(
-            allocatedBytes: totalBytes,
+            inspection: inspection, allocatedBytes: totalBytes,
             fileCount: fileCount,
             latestModificationDate: latestModDate == .distantPast ? fallbackModDate : latestModDate
         )

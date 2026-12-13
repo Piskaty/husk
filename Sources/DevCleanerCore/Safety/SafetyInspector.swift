@@ -49,7 +49,7 @@ public actor GitInspectionCache {
         cache.removeAll()
     }
 
-    private static func computeGitState(at gitRoot: URL, runGitProcess: Bool) -> CachedGitState {
+    static func computeGitState(at gitRoot: URL, runGitProcess: Bool) -> CachedGitState {
         let fm = FileManager.default
         let gitDir = gitRoot.appendingPathComponent(".git")
         guard fm.fileExists(atPath: gitDir.path) else {
@@ -60,6 +60,16 @@ public actor GitInspectionCache {
                 latestGitTimestamp: nil,
                 isReadOnlyClone: false
             )
+        }
+
+        if ["HEAD", "logs/HEAD", "index", "FETCH_HEAD"].contains(where: {
+            var isDirectory: ObjCBool = false
+            return SafetyInspector.pathComponentError(for: gitDir) != nil ||
+                (fm.fileExists(atPath: gitDir.path, isDirectory: &isDirectory) && isDirectory.boolValue &&
+                 SafetyInspector.pathComponentError(for: gitDir.appendingPathComponent($0)) != nil)
+        }) {
+            return CachedGitState(isGitRepo: true, hasUncommittedChanges: true, gitBranch: nil,
+                                  latestGitTimestamp: Date(), isReadOnlyClone: false)
         }
 
         // Parse branch name from .git/HEAD without spawning a process
@@ -126,7 +136,7 @@ public actor GitInspectionCache {
             "--no-optional-locks",
             "status",
             "--porcelain",
-            "--untracked-files=no"
+            "--untracked-files=normal"
         ]
 
         guard let output = try? CommandRunner.run(gitExecutable.path, arguments: arguments,
@@ -258,7 +268,7 @@ public struct SafetyInspector: Sendable {
         return validateDeletionTarget(item.path, allowedWorkspaceRoots: allowedWorkspaceRoots)
     }
 
-    private func validatePath(_ url: URL, protectedRoots: [URL]) -> Result<Void, SafetyValidationError> {
+    func validatePath(_ url: URL, protectedRoots: [URL]) -> Result<Void, SafetyValidationError> {
         let path = Self.platformPath(url)
         if let error = Self.pathComponentError(for: url) {
             return .failure(error)
@@ -268,7 +278,7 @@ public struct SafetyInspector: Sendable {
         }
         let identity = CleanupTargetIdentity.read(at: url)
         if protectedRoots.contains(where: {
-            Self.contains(Self.platformPath($0), in: path) ||
+            Self.contains(Self.platformPath($0).lowercased(), in: path.lowercased()) ||
                 (identity != nil && CleanupTargetIdentity.read(at: $0) == identity)
         }) {
             return .failure(.cannotDeleteScanRootItself(url.path))
@@ -310,6 +320,7 @@ public struct SafetyInspector: Sendable {
 
         for case let entry as URL in entries {
             if Task.isCancelled { return .targetChanged(url.path) }
+            if isSymbolicLink(at: entry) { return .symbolicLinkRejected(entry.path) }
             if entry.lastPathComponent.lowercased() == ".git" {
                 return .containsGitCheckout(entry.deletingLastPathComponent().path)
             }
@@ -330,6 +341,28 @@ public struct SafetyInspector: Sendable {
         path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
     }
 
+    static func shellArgument(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Check every enclosing index, even for nested repositories or a workspace inside a repo.
+    static func hasNoTrackedContents(_ url: URL) -> Bool {
+        var parent = url.deletingLastPathComponent()
+        while parent.path != "/" {
+            let git = parent.appendingPathComponent(".git")
+            var info = stat()
+            if lstat(git.path, &info) == 0 {
+                guard info.st_mode & S_IFMT != S_IFLNK,
+                      let tracked = try? CommandRunner.run("/usr/bin/git", arguments: [
+                        "-C", parent.path, "--no-optional-locks", "--literal-pathspecs", "ls-files", "-z",
+                        "--", String(url.path.dropFirst(parent.path.count + 1))
+                      ], timeout: 5, captureOutput: true), tracked.isEmpty else { return false }
+            } else if errno != ENOENT { return false }
+            parent.deleteLastPathComponent()
+        }
+        return true
+    }
+
     // MARK: - Layer 2: Parent-Manifest Verification
 
     public static func matchingProjectRule(forFolderNamed folderName: String, inParent parentDirectory: URL) -> ProjectArtifactRule? {
@@ -339,7 +372,9 @@ public struct SafetyInspector: Sendable {
         let fm = FileManager.default
         for rule in candidates {
             let hasManifest = rule.requiredSiblingManifests.contains { manifestName in
-                let manifestPath = parentDirectory.appendingPathComponent(manifestName).path
+                let manifest = parentDirectory.appendingPathComponent(manifestName)
+                guard pathComponentError(for: manifest) == nil else { return false }
+                let manifestPath = manifest.path
                 var isDir: ObjCBool = false
                 return fm.fileExists(atPath: manifestPath, isDirectory: &isDir) && !isDir.boolValue
             }
@@ -354,12 +389,7 @@ public struct SafetyInspector: Sendable {
 
     public static func inferRebuildCommand(for projectDirectory: URL, ecosystem: Ecosystem, homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
         let fm = FileManager.default
-        let homePath = homeDirectory.standardizedFileURL.path
-        let rawPath = projectDirectory.standardizedFileURL.path
-        let displayDir = rawPath.hasPrefix(homePath)
-            ? "~" + rawPath.dropFirst(homePath.count)
-            : rawPath
-        let quotedDir = displayDir.contains(" ") ? "\"\(displayDir)\"" : displayDir
+        let quotedDir = shellArgument(projectDirectory.standardizedFileURL.path)
 
         switch ecosystem {
         case .node:
@@ -389,7 +419,7 @@ public struct SafetyInspector: Sendable {
             }
         case .jvm:
             return "cd \(quotedDir) && ./gradlew build"
-        case .xcode, .homebrew, .docker, .aiModels, .git:
+        case .macApp, .xcode, .homebrew, .docker, .aiModels, .git:
             return "cd \(quotedDir)"
         }
     }
@@ -455,12 +485,12 @@ public struct SafetyInspector: Sendable {
         )
     }
 
-    private static func findEnclosingGitRoot(startingAt directory: URL, stopAt boundary: URL) -> URL? {
+    static func findEnclosingGitRoot(startingAt directory: URL, stopAt boundary: URL) -> URL? {
         let fm = FileManager.default
         var current = directory.standardizedFileURL
         let boundaryPath = boundary.standardizedFileURL.path
 
-        for _ in 0..<6 {
+        while true {
             let gitCandidate = current.appendingPathComponent(".git")
             if fm.fileExists(atPath: gitCandidate.path) {
                 return current
@@ -477,7 +507,7 @@ public struct SafetyInspector: Sendable {
         return nil
     }
 
-    private static func detectActiveLockFiles(projectDirectory: URL, artifactURL: URL, gitRoot: URL?, now: Date) -> Bool {
+    static func detectActiveLockFiles(projectDirectory: URL, artifactURL: URL, gitRoot: URL?, now: Date) -> Bool {
         let fm = FileManager.default
         var lockCandidates: [URL] = [
             artifactURL.appendingPathComponent("lock"),
@@ -485,11 +515,18 @@ public struct SafetyInspector: Sendable {
             projectDirectory.appendingPathComponent(".next/lock")
         ]
         if let gitRoot {
-            lockCandidates.append(gitRoot.appendingPathComponent(".git/index.lock"))
+            let git = gitRoot.appendingPathComponent(".git")
+            if pathComponentError(for: git) != nil { return true }
+            var directory: ObjCBool = false
+            if fm.fileExists(atPath: git.path, isDirectory: &directory), !directory.boolValue {
+                if GitWorktreeInspector.hasIndexLock(at: gitRoot) { return true }
+            } else {
+                lockCandidates.append(git.appendingPathComponent("index.lock"))
+            }
         }
 
         for candidate in lockCandidates {
-            if fm.fileExists(atPath: candidate.path) {
+            if pathComponentError(for: candidate) != nil || fm.fileExists(atPath: candidate.path) {
                 return true
             }
         }
@@ -518,6 +555,7 @@ public enum SafetyValidationError: Error, LocalizedError, Sendable, Equatable {
     case cannotDeleteScanRootItself(String)
     case outsideAllowedBoundaries(String)
     case targetChanged(String)
+    case appChanged(String, AppPresence)
     case containsGitCheckout(String)
 
     public var errorDescription: String? {
@@ -530,6 +568,13 @@ public enum SafetyValidationError: Error, LocalizedError, Sendable, Equatable {
             return "Cannot delete a root workspace folder itself: \(path)"
         case .outsideAllowedBoundaries(let path):
             return "Path is outside configured workspace and cache boundaries: \(path)"
+        case .appChanged(let owner, let status):
+            switch status {
+            case .installed: return "\(owner) is back on your Mac. Its files were left in place."
+            case .running: return "\(owner) is running. Quit it and scan again."
+            case .uncertain: return "Husk couldn’t verify the location of \(owner). Its files were left in place."
+            case .notFound: return "\(owner) is no longer available. Scan again to check for leftovers."
+            }
         case .targetChanged(let path):
             return "The target changed since the scan or is inaccessible. Rescan before cleaning: \(path)"
         case .containsGitCheckout(let path):

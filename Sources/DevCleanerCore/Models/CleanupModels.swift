@@ -1,6 +1,7 @@
 import Foundation
 
 public enum CleanupCategory: String, CaseIterable, Codable, Sendable, Identifiable {
+    case appFiles = "app_files"
     case projectArtifacts = "project_artifacts"
     case packageCaches = "package_caches"
     case xcodeClutter = "xcode_clutter"
@@ -10,6 +11,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Sendable, Identifiab
 
     public var title: String {
         switch self {
+        case .appFiles: return "App files"
         case .projectArtifacts: return "Project Artifacts"
         case .packageCaches: return "Package Caches"
         case .xcodeClutter: return "Xcode & Apple"
@@ -19,6 +21,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Sendable, Identifiab
 
     public var subtitle: String {
         switch self {
+        case .appFiles: return "Caches and archived logs"
         case .projectArtifacts: return "node_modules, target/, .build/, .venv, .next, .gradle"
         case .packageCaches: return "bun, pnpm, npm, yarn, cargo, uv, pip, Homebrew"
         case .xcodeClutter: return "DerivedData, DeviceSupport, Simulators, Archives"
@@ -28,6 +31,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Sendable, Identifiab
 
     public var systemImage: String {
         switch self {
+        case .appFiles: return "app.dashed"
         case .projectArtifacts: return "folder"
         case .packageCaches: return "shippingbox"
         case .xcodeClutter: return "hammer"
@@ -84,6 +88,7 @@ public enum SafetyTier: Int, CaseIterable, Codable, Sendable, Comparable, Identi
 }
 
 public enum Ecosystem: String, CaseIterable, Codable, Sendable, Identifiable {
+    case macApp = "mac_app"
     case node = "node"
     case rust = "rust"
     case swift = "swift"
@@ -99,6 +104,7 @@ public enum Ecosystem: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var title: String {
         switch self {
+        case .macApp: return "Mac apps"
         case .node: return "Node & Web"
         case .rust: return "Rust"
         case .swift: return "Swift"
@@ -114,6 +120,7 @@ public enum Ecosystem: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var systemImage: String {
         switch self {
+        case .macApp: return "app"
         case .node: return "globe"
         case .rust: return "gearshape.2"
         case .swift: return "swift"
@@ -239,10 +246,10 @@ public struct ProjectProtectionState: Codable, Sendable, Equatable {
     public var shieldReasons: [String] {
         var reasons: [String] = []
         if hasActiveProcess {
-            reasons.append("Running process")
+            reasons.append("Active lockfile")
         }
         if hasUncommittedChanges {
-            reasons.append("Dirty git tree")
+            reasons.append("Uncommitted changes")
         }
         if isGitRepo && isRecentlyActive {
             if daysSinceLastActivity <= 0 {
@@ -311,6 +318,33 @@ public struct CleanupItem: Identifiable, Codable, Sendable, Equatable {
     public internal(set) var worktreeArtifacts: [CleanupItem]? = nil
     public internal(set) var containingWorktreePath: URL? = nil
     let targetIdentity: CleanupTargetIdentity?
+    public internal(set) var appEvidence: AppEvidence?
+    var inspection: FileInspection?
+    public var isSelectable: Bool {
+        if actionKind.isToolCommand { return !protection.isShielded && baseSafetyTier != .protectedManual }
+        if containingWorktreePath != nil { return !protection.hasActiveProcess }
+        return effectiveSafetyTier != .protectedManual
+    }
+
+    func measured(_ metrics: DirectoryMetrics) -> Self {
+        var copy = self
+        copy.inspection = metrics.inspection
+        return copy
+    }
+
+    public static func total(_ items: [CleanupItem]) -> Int64 {
+        var seen = Set<String>()
+        return items.reduce(0) { $0 + $1.uniqueBytes(seen: &seen) }
+    }
+
+    public func uniqueBytes(seen: inout Set<String>) -> Int64 {
+        guard !actionKind.isToolCommand else { return 0 }
+        var bytes = allocatedSizeBytes
+        if let links = inspection?.linkedFiles {
+            for (key, size) in links where !seen.insert(key).inserted { bytes -= size }
+        }
+        return max(0, bytes)
+    }
 
     public init(
         id: String? = nil,
@@ -428,14 +462,16 @@ public struct DryRunManifest: Codable, Sendable, Equatable {
         self.generatedAt = generatedAt
         self.mode = mode
         self.items = items
-        self.totalBytes = items.reduce(0) { $0 + $1.allocatedSizeBytes }
+        self.totalBytes = CleanupItem.total(items)
         self.totalFiles = items.reduce(0) { $0 + $1.fileCount }
 
         var tierMap: [SafetyTier: Int64] = [:]
         var catMap: [CleanupCategory: Int64] = [:]
+        var seen = Set<String>()
         for item in items {
-            tierMap[item.effectiveSafetyTier, default: 0] += item.allocatedSizeBytes
-            catMap[item.category, default: 0] += item.allocatedSizeBytes
+            let bytes = item.uniqueBytes(seen: &seen)
+            tierMap[item.effectiveSafetyTier, default: 0] += bytes
+            catMap[item.category, default: 0] += bytes
         }
         self.bytesByTier = tierMap
         self.bytesByCategory = catMap
@@ -490,6 +526,7 @@ public struct CleanedItemRecord: Codable, Sendable, Equatable, Identifiable {
     public let originalPath: String
     public let trashedPath: String?
     public let sizeBytes: Int64
+    public var restoreIssue: String?
     public var isRestored: Bool
     public let errorDescription: String?
     public let rebuildCommand: String?
@@ -614,6 +651,7 @@ public struct CleanupSessionRecord: Codable, Sendable, Equatable, Identifiable {
         let moved = totalBytesMovedToTrash > 0
             ? "\(ByteFormatting.string(from: totalBytesMovedToTrash)) moved to Trash"
             : nil
+        if let moved, totalBytesReclaimed == 0 { return moved }
         if usesObservedFreeSpace == true {
             return [moved, "\(formattedTotalReclaimed) free space gained"].compactMap { $0 }.joined(separator: " · ")
         }
@@ -624,7 +662,8 @@ public struct CleanupSessionRecord: Codable, Sendable, Equatable, Identifiable {
     public var rebuildShellScript: String? {
         var seen = Set<String>()
         var commands: [String] = []
-        for item in items {
+        guard !wasDryRun else { return nil }
+        for item in items where item.errorDescription == nil && !item.isRestored {
             if let cmd = item.rebuildCommand, !seen.contains(cmd) {
                 seen.insert(cmd)
                 commands.append(cmd)

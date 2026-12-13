@@ -5,7 +5,17 @@ import ServiceManagement
 import DevCleanerCore
 
 public enum SidebarDestination: Hashable, Identifiable {
+    case cleanup
+    case leftovers
     case allJunk
+
+    var isDeveloper: Bool {
+        switch self {
+        case .cleanup, .leftovers, .auditHistory, .settings, .changelog: false
+        default: true
+        }
+    }
+
     case safeSweep
     case category(CleanupCategory)
     case worktrees
@@ -21,6 +31,8 @@ public enum SidebarDestination: Hashable, Identifiable {
 
     public var id: String {
         switch self {
+        case .cleanup: return "cleanup"
+        case .leftovers: return "leftovers"
         case .allJunk: return "all_junk"
         case .safeSweep: return "safe_sweep"
         case .category(let cat): return "cat_\(cat.rawValue)"
@@ -39,7 +51,9 @@ public enum SidebarDestination: Hashable, Identifiable {
 
     public var title: String {
         switch self {
-        case .allJunk: return "All Items"
+        case .cleanup: return "Cleanup"
+        case .leftovers: return "App Leftovers"
+        case .allJunk: return "Developer"
         case .safeSweep: return "Safe Sweep"
         case .category(let cat): return cat.title
         case .worktrees: return "Worktrees"
@@ -57,8 +71,10 @@ public enum SidebarDestination: Hashable, Identifiable {
 
     public var subtitle: String {
         switch self {
-        case .allJunk: return "All discovered developer artifacts and caches"
-        case .safeSweep: return "Rebuildable artifacts in clean, inactive projects (30d+)"
+        case .cleanup: return "App caches and archived logs"
+        case .leftovers: return "Files from apps no longer found"
+        case .allJunk: return "Build folders and developer caches"
+        case .safeSweep: return "Rebuildable files in inactive projects"
         case .category(let cat): return cat.subtitle
         case .worktrees: return "Linked git worktrees inspected for merged status, uncommitted changes, and locks"
         case .dormantClones: return "Read-only git clones (0 local commits) and repos untouched for 120+ days"
@@ -69,13 +85,15 @@ public enum SidebarDestination: Hashable, Identifiable {
         case .scanChanges: return "Projects and folders that grew between your last two scans"
         case .dockerStorage: return "Storage usage reported by your local Docker engine"
         case .changelog: return "Changes in every Husk release"
-        case .settings: return "Configure safety thresholds, scan scope, exclusions, menu bar alerts, and app updates"
+        case .settings: return "Scan scope, exclusions, developer tools and updates"
         }
     }
 
     public var systemImage: String {
         switch self {
-        case .allJunk: return "square.grid.2x2"
+        case .cleanup: return "sparkles"
+        case .leftovers: return "shippingbox"
+        case .allJunk: return "chevron.left.forwardslash.chevron.right"
         case .safeSweep: return "sparkles"
         case .category(let cat): return cat.systemImage
         case .worktrees: return "arrow.triangle.branch"
@@ -129,41 +147,103 @@ public struct StatusBannerState: Identifiable, Equatable {
 public final class AppViewModel {
     public var allScannedItems: [CleanupItem] = []
     public var selectedIDs: Set<String> = []
-    public var sidebarDestination: SidebarDestination = .allJunk
-    public var selectedEcosystem: Ecosystem? = nil
-    public var selectedStalenessBucket: StalenessBucket? = nil
-    public var searchText: String = ""
+    let mac = MacCleanup()
+    var receipt: CleanupSessionRecord?
+    var checkingMac = false
+    var developerScanned = false
+    var skippedFolders = Set<String>()
+    var diskChecked = Date()
+    var showAbout = false
+    var focusSearch = 0
+    var historyIssue: String?
+    var developerEnabled = false {
+        didSet {
+            UserDefaults.standard.set(developerEnabled, forKey: "Husk.Developer")
+            if !developerEnabled {
+                if sidebarDestination.isDeveloper { sidebarDestination = .cleanup }
+                allScannedItems.removeAll()
+                developerScanned = false
+                scanComparison = nil
+            }
+        }
+    }
+    var menuBarEnabled = false {
+        didSet { UserDefaults.standard.set(menuBarEnabled, forKey: "Husk.MenuBar") }
+    }
+    var includeLogs = true {
+        didSet {
+            UserDefaults.standard.set(includeLogs, forKey: "Husk.Logs")
+            invalidateResults()
+        }
+    }
+    var keptApps: [String: String] = [:] {
+        didSet {
+            UserDefaults.standard.set(keptApps, forKey: "Husk.KeptApps")
+            mac.reset()
+            mac.report?.items.removeAll { keptApps[$0.appEvidence?.bundleID ?? ""] != nil }
+        }
+    }
+    public var sidebarDestination: SidebarDestination = .cleanup {
+        didSet {
+            guard oldValue != sidebarDestination else { return }
+            if isScanning && (checkingMac || !sidebarDestination.isDeveloper || sidebarDestination == .dockerStorage) { stopScan() }
+            mac.reset()
+            selectedEcosystem = nil
+            selectedStalenessBucket = nil
+            searchText = ""
+            clearSelection()
+            statusBanner = nil
+            receipt = nil
+            if sidebarDestination == .leftovers { openSingleLeftover() }
+        }
+    }
+    public var selectedEcosystem: Ecosystem? = nil { didSet { clearSelection() } }
+    public var selectedStalenessBucket: StalenessBucket? = nil { didSet { clearSelection() } }
+    public var searchText: String = "" { didSet { clearSelection() } }
     public var sortOrder: ArtifactSortOrder = .sizeDescending
 
     // Persisted Preferences
     public var workspaceRoots: [URL] = []
     public var ignoredPaths: [String] = [] {
-        didSet { UserDefaults.standard.set(ignoredPaths, forKey: Keys.ignoredPaths) }
+        didSet {
+            UserDefaults.standard.set(ignoredPaths, forKey: Keys.ignoredPaths)
+            invalidateResults()
+        }
     }
     public var includeGlobalCaches: Bool = true {
-        didSet { UserDefaults.standard.set(includeGlobalCaches, forKey: Keys.includeGlobalCaches) }
+        didSet {
+            UserDefaults.standard.set(includeGlobalCaches, forKey: Keys.includeGlobalCaches)
+            invalidateResults()
+        }
     }
     public var maxWorkspaceDepth: Int = 6 {
-        didSet { UserDefaults.standard.set(maxWorkspaceDepth, forKey: Keys.maxWorkspaceDepth) }
+        didSet {
+            UserDefaults.standard.set(maxWorkspaceDepth, forKey: Keys.maxWorkspaceDepth)
+            invalidateResults()
+        }
     }
     public var activeShieldWindowDays: Int = 7 {
-        didSet { UserDefaults.standard.set(activeShieldWindowDays, forKey: Keys.activeShieldWindowDays) }
+        didSet {
+            UserDefaults.standard.set(activeShieldWindowDays, forKey: Keys.activeShieldWindowDays)
+            invalidateResults()
+        }
     }
     public var safeSweepMinimumStaleDays: Int = 30 {
-        didSet { UserDefaults.standard.set(safeSweepMinimumStaleDays, forKey: Keys.safeSweepMinimumStaleDays) }
+        didSet {
+            UserDefaults.standard.set(safeSweepMinimumStaleDays, forKey: Keys.safeSweepMinimumStaleDays)
+            invalidateResults()
+        }
     }
     public var gitGCMinimumMB: Int = 60 {
-        didSet { UserDefaults.standard.set(gitGCMinimumMB, forKey: Keys.gitGCMinimumMB) }
-    }
-    public var menuBarAlertThresholdGB: Double = 15.0 {
-        didSet { UserDefaults.standard.set(menuBarAlertThresholdGB, forKey: Keys.menuBarAlertThresholdGB) }
+        didSet {
+            UserDefaults.standard.set(gitGCMinimumMB, forKey: Keys.gitGCMinimumMB)
+            invalidateResults()
+        }
     }
     public var lowDiskWarningThresholdGB: Double = 35.0 {
         didSet { UserDefaults.standard.set(lowDiskWarningThresholdGB, forKey: Keys.lowDiskWarningThresholdGB) }
     }
-    public var deletionMode: DeletionMode = .moveToTrash {
-        didSet { UserDefaults.standard.set(deletionMode.rawValue, forKey: Keys.deletionMode) }
-    }
+    public let deletionMode: DeletionMode = .moveToTrash
     public var updateSource: String = UpdateService.defaultGitHubRepo {
         didSet { UserDefaults.standard.set(updateSource, forKey: Keys.updateSource) }
     }
@@ -208,7 +288,6 @@ public final class AppViewModel {
         static let activeShieldWindowDays = "Husk.ActiveShieldWindowDays.v1"
         static let safeSweepMinimumStaleDays = "Husk.SafeSweepMinimumStaleDays.v1"
         static let gitGCMinimumMB = "Husk.GitGCMinimumMB.v1"
-        static let menuBarAlertThresholdGB = "Husk.MenuBarAlertThresholdGB.v1"
         static let lowDiskWarningThresholdGB = "Husk.LowDiskWarningThresholdGB.v1"
         static let deletionMode = "Husk.DeletionMode.v1"
         static let updateSource = "Husk.UpdateSource.v1"
@@ -235,16 +314,18 @@ public final class AppViewModel {
         if let gc = defaults.object(forKey: Keys.gitGCMinimumMB) as? Int, gc >= 10 {
             self.gitGCMinimumMB = gc
         }
-        if let mb = defaults.object(forKey: Keys.menuBarAlertThresholdGB) as? Double, mb > 0 {
-            self.menuBarAlertThresholdGB = mb
-        }
         if let ld = defaults.object(forKey: Keys.lowDiskWarningThresholdGB) as? Double, ld > 0 {
             self.lowDiskWarningThresholdGB = ld
         }
-        if let modeRaw = defaults.string(forKey: Keys.deletionMode),
-           let mode = DeletionMode(rawValue: modeRaw) {
-            self.deletionMode = mode
-        }
+        let upgrading = defaults.string(forKey: Keys.lastLaunchedVersion)?.hasPrefix("1.") == true ||
+            defaults.object(forKey: Keys.savedRoots) != nil || defaults.object(forKey: Keys.deletionMode) != nil
+        self.developerEnabled = defaults.object(forKey: "Husk.Developer") as? Bool ?? upgrading
+        self.menuBarEnabled = defaults.object(forKey: "Husk.MenuBar") as? Bool ?? upgrading
+        self.includeLogs = defaults.object(forKey: "Husk.Logs") as? Bool ?? true
+        self.keptApps = defaults.dictionary(forKey: "Husk.KeptApps") as? [String: String] ?? [:]
+        defaults.set(developerEnabled, forKey: "Husk.Developer")
+        defaults.set(menuBarEnabled, forKey: "Husk.MenuBar")
+        defaults.removeObject(forKey: Keys.deletionMode)
         if let src = defaults.string(forKey: Keys.updateSource), !src.isEmpty {
             self.updateSource = src
         }
@@ -253,7 +334,7 @@ public final class AppViewModel {
         }
 
         self.launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
-        self.auditSessions = auditStore.loadSessions()
+        reloadHistory()
         self.diskSpace = DiskSpaceSnapshot.current()
         loadChangelog(using: defaults)
     }
@@ -275,7 +356,7 @@ public final class AppViewModel {
         changelog = ChangelogRelease.parse(markdown)
         let previous = defaults.string(forKey: Keys.lastLaunchedVersion).flatMap(SemanticVersion.init(string:))
         whatsNew = ChangelogRelease.whatsNew(in: changelog, current: current, previous: previous)
-        isShowingWhatsNew = !whatsNew.isEmpty
+        isShowingWhatsNew = previous != nil && !whatsNew.isEmpty
         defaults.set(current.description, forKey: Keys.lastLaunchedVersion)
     }
 
@@ -308,71 +389,19 @@ public final class AppViewModel {
     public func canAddWorktreeToScan(_ worktree: CleanupItem) -> Bool {
         guard worktree.worktree?.isPrunable == false,
               !SafetyInspector().isForbiddenPath(worktree.path) else { return false }
-        let path = worktree.path.resolvingSymlinksInPath().path
+        let path = worktree.path.standardizedFileURL.path
         return !workspaceRoots.contains { root in
-            let rootPath = root.resolvingSymlinksInPath().path
+            let rootPath = root.standardizedFileURL.path
             return path == rootPath || path.hasPrefix(rootPath == "/" ? "/" : rootPath + "/")
         }
-    }
-
-    public var totalFoundBytes: Int64 {
-        items.reduce(0) { $0 + $1.allocatedSizeBytes }
-    }
-
-    public var formattedTotalFoundBytes: String {
-        ByteFormatting.string(from: totalFoundBytes)
-    }
-
-    public var safeSweepItems: [CleanupItem] {
-        items.filter { $0.isEligibleForSafeSweep(minimumStaleDays: safeSweepMinimumStaleDays) }
-    }
-
-    public var safeSweepTotalBytes: Int64 {
-        safeSweepItems.reduce(0) { $0 + $1.allocatedSizeBytes }
-    }
-
-    public var formattedSafeSweepBytes: String {
-        ByteFormatting.string(from: safeSweepTotalBytes)
     }
 
     public var worktreeItems: [CleanupItem] {
         items.filter { $0.worktree != nil }
     }
 
-    public var worktreeTotalBytes: Int64 {
-        worktreeItems.reduce(0) { $0 + $1.allocatedSizeBytes }
-    }
-
-    public var safeMergedWorktreeItems: [CleanupItem] {
-        worktreeItems.filter { item in
-            guard let wt = item.worktree else { return false }
-            if wt.isPrunable { return true }
-            return wt.isMergedIntoMain && !wt.isLocked && !item.protection.hasUncommittedChanges && !item.protection.hasActiveProcess
-        }
-    }
-
-    public var dormantCloneItems: [CleanupItem] {
-        items.filter { $0.protection.isDormantOrOrphaned && $0.category == .projectArtifacts }
-    }
-
-    public var dormantCloneTotalBytes: Int64 {
-        dormantCloneItems.reduce(0) { $0 + $1.allocatedSizeBytes }
-    }
-
     public var toolCommandItems: [CleanupItem] {
         items.filter { $0.actionKind.isToolCommand }
-    }
-
-    public var toolCommandTotalBytes: Int64 {
-        toolCommandItems.reduce(0) { $0 + $1.allocatedSizeBytes }
-    }
-
-    public var shieldedItems: [CleanupItem] {
-        items.filter(\.protection.isShielded)
-    }
-
-    public var shieldedTotalBytes: Int64 {
-        shieldedItems.reduce(0) { $0 + $1.allocatedSizeBytes }
     }
 
     public var selectedItems: [CleanupItem] {
@@ -381,15 +410,11 @@ public final class AppViewModel {
     }
 
     public var selectedTotalBytes: Int64 {
-        selectedItems.reduce(0) { $0 + $1.allocatedSizeBytes }
+        CleanupItem.total(selectedItems)
     }
 
     public var formattedSelectedBytes: String {
         ByteFormatting.string(from: selectedTotalBytes)
-    }
-
-    public var maxItemBytes: Int64 {
-        max(1, items.map(\.allocatedSizeBytes).max() ?? 1)
     }
 
     public var isLowDiskSpace: Bool {
@@ -398,46 +423,18 @@ public final class AppViewModel {
         return freeGB < lowDiskWarningThresholdGB
     }
 
-    public var isAboveJunkThreshold: Bool {
-        let junkGB = Double(totalFoundBytes) / 1_000_000_000.0
-        return junkGB >= menuBarAlertThresholdGB
-    }
-
-    public var hasAvailableUpdate: Bool {
-        if case .updateAvailable = updateStatus { return true }
-        return false
-    }
-
-    public var needsMenuBarAttention: Bool {
-        isLowDiskSpace || isAboveJunkThreshold || hasAvailableUpdate
-    }
-
-    public func bytes(for category: CleanupCategory) -> Int64 {
-        items.filter { $0.category == category }.reduce(0) { $0 + $1.allocatedSizeBytes }
-    }
-
-    public func bytes(for tier: SafetyTier) -> Int64 {
-        items.filter { $0.effectiveSafetyTier == tier }.reduce(0) { $0 + $1.allocatedSizeBytes }
-    }
-
-    public func bytes(for bucket: StalenessBucket) -> Int64 {
-        items.filter { $0.stalenessBucket == bucket }.reduce(0) { $0 + $1.allocatedSizeBytes }
-    }
-
-    public func count(for bucket: StalenessBucket) -> Int {
-        items.filter { $0.stalenessBucket == bucket }.count
-    }
-
     public var filteredItems: [CleanupItem] {
         var result = items
 
         switch sidebarDestination {
         case .allJunk:
-            break
+            result.removeAll { $0.actionKind.isToolCommand }
+        case .cleanup, .leftovers:
+            return []
         case .safeSweep:
             result = result.filter { $0.isEligibleForSafeSweep(minimumStaleDays: safeSweepMinimumStaleDays) }
         case .category(let category):
-            result = result.filter { $0.category == category }
+            result = result.filter { $0.category == category && !$0.actionKind.isToolCommand }
         case .worktrees:
             result = result.filter { $0.worktree != nil }
         case .dormantClones:
@@ -445,13 +442,16 @@ public final class AppViewModel {
         case .toolCleaners:
             result = result.filter { $0.actionKind.isToolCommand }
         case .shieldedProjects:
-            result = result.filter(\.protection.isShielded)
+            result = result.filter { !$0.isSelectable }
         case .tier(let tier):
             result = result.filter { $0.effectiveSafetyTier == tier }
         case .auditHistory, .scanChanges, .dockerStorage, .changelog, .settings:
             break
         }
 
+        if sidebarDestination != .toolCleaners && sidebarDestination != .worktrees {
+            result.removeAll { $0.actionKind.isToolCommand }
+        }
         result = result.filter {
             matchesItemFilters($0) || (sidebarDestination == .worktrees && !worktreeArtifacts(for: $0).isEmpty)
         }
@@ -495,11 +495,116 @@ public final class AppViewModel {
 
     public func refreshDiskSpace() {
         diskSpace = DiskSpaceSnapshot.current()
+        diskChecked = Date()
+    }
+
+    private var scanID = UUID()
+
+    func stopScan() {
+        scanTask?.cancel()
+        scanID = UUID()
+        isScanning = false
+        if checkingMac { mac.stopped = true }
+        checkingMac = false
+        scanProgressText = "Scan stopped"
+    }
+
+    func invalidateResults() {
+        if isScanning { stopScan() }
+        clearSelection()
+        mac.reset()
+        mac.report = nil
+        mac.stopped = false
+        allScannedItems = []
+        developerScanned = false
+        scanComparison = nil
+    }
+
+    func openSingleLeftover() {
+        let owners = AppOwner.group(mac.items(.leftovers))
+        if owners.count == 1 { mac.review(.leftovers, owner: owners[0].id) }
+    }
+
+    func scanCurrent() {
+        guard !isScanning, !isCleaning, !isShowingDryRunPreview, !updateInstallPhase.isInProgress else { return }
+        if sidebarDestination.isDeveloper {
+            if sidebarDestination == .dockerStorage { sidebarDestination = .allJunk }
+            startScan()
+            return
+        }
+        if sidebarDestination != .leftovers { sidebarDestination = .cleanup }
+        let focused = sidebarDestination == .leftovers
+        mac.reset()
+        mac.report = nil
+        mac.stopped = false
+        mac.limitedToLeftovers = focused
+        mac.growth = [:]
+        receipt = nil
+        statusBanner = nil
+        checkingMac = true
+        isScanning = true
+        refreshDiskSpace()
+        scanProgressText = "Checking supported locations…"
+        let id = UUID()
+        scanID = id
+        let logScope = includeLogs
+        let kept = Set(keptApps.keys)
+        let exclusions = ignoredPaths
+        let scanner = AppFileScanner(excludedPaths: exclusions, protectedRoots: workspaceRoots,
+                                     lookup: { InstalledApps.presence($0) })
+        let config = ScanConfiguration(workspaceRoots: workspaceRoots, includeGlobalCaches: logScope)
+        let start = Date()
+        scanTask = Task { [weak self] in
+            let worker = Task.detached(priority: .userInitiated) { [weak self] in
+                scanner.scan(includeLogs: logScope, leftoversOnly: focused, keptApps: kept) { [weak self] name in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.scanID == id, self.isScanning else { return }
+                        self.scanProgressText = name
+                    }
+                }
+            }
+            let report = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard let self, !Task.isCancelled, self.scanID == id else { return }
+            if report.skipped.isEmpty {
+                let snapshot = ScanSnapshot(scope: .init(configuration: config,
+                    excludedPaths: exclusions + Array(kept), provider: focused ? "leftovers-v1" : "apps-v1"),
+                    startedAt: start, items: report.items)
+                let comparison = try? await self.scanHistory.record(snapshot)
+                guard !Task.isCancelled, self.scanID == id else { return }
+                self.mac.growth = Dictionary(uniqueKeysWithValues:
+                    (comparison?.growingProjects ?? []).map { ($0.id, $0.bytesAdded) })
+            }
+            self.mac.report = report
+            if self.sidebarDestination == .leftovers { self.openSingleLeftover() }
+            self.checkingMac = false
+            self.isScanning = false
+            self.refreshDiskSpace()
+        }
+    }
+
+    func keep(_ item: CleanupItem) {
+        guard let id = item.appEvidence?.bundleID else { return }
+        keptApps[id] = item.projectName
+        statusBanner = .init(title: "Keeping \(item.projectName)", subtitle: "Manage exclusions in Settings.", isSuccess: true)
+    }
+
+    func moveReviewedFiles() {
+        guard !mac.targets.isEmpty, !isScanning, !isCleaning, historyIssue == nil,
+              sidebarDestination == .cleanup || sidebarDestination == .leftovers else { return }
+        activeDryRunManifest = DryRunManifest(items: mac.targets, mode: .moveToTrash)
+        executeConfirmedCleanup()
     }
 
     public func startScan() {
-        guard !isCleaning else { return }
+        guard developerEnabled, !isCleaning, !isShowingDryRunPreview, !updateInstallPhase.isInProgress else { return }
         scanTask?.cancel()
+        let id = UUID()
+        scanID = id
+        checkingMac = false
+        clearSelection()
+        allScannedItems = []
+        developerScanned = false
+        skippedFolders.removeAll()
         isScanning = true
         refreshDiskSpace()
         scanProgressText = "Scanning workspaces & caches…"
@@ -511,20 +616,26 @@ public final class AppViewModel {
             includeGlobalCaches: includeGlobalCaches,
             maxWorkspaceDepth: maxWorkspaceDepth,
             activeShieldWindowDays: activeShieldWindowDays,
-            gitGCMinimumBytes: Int64(gitGCMinimumMB) * 1024 * 1024
+            gitGCMinimumBytes: Int64(gitGCMinimumMB) * 1024 * 1024,
+            excludedPaths: ignoredPaths
         )
         let startedAt = Date()
 
         scanTask = Task { [weak self] in
             guard let self else { return }
-            let scannedItems = await scanner.scan(configuration: config) { [weak self] progress in
+            let scannedItems = await scanner.scan(configuration: config, onSkip: { [weak self] path in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isScanning else { return }
+                    if self?.scanID == id { self?.skippedFolders.insert(path) }
+                }
+            }, onProgress: { [weak self] progress in
+                guard progress.discoveredCount < 10 || progress.discoveredCount.isMultiple(of: 10) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.isScanning, self.scanID == id else { return }
                     self.scanProgressText = progress.currentPath
                     self.discoveredDuringScanCount = progress.discoveredCount
                     self.discoveredDuringScanBytes = progress.totalAllocatedBytes
                 }
-            }
+            })
 
             guard !Task.isCancelled else { return }
             let elapsed = Date().timeIntervalSince(startedAt)
@@ -534,7 +645,7 @@ public final class AppViewModel {
                 items: scannedItems.filter { !self.isExcluded($0) }
             )
             do {
-                let comparison = try await self.scanHistory.record(snapshot)
+                let comparison = self.skippedFolders.isEmpty ? try await self.scanHistory.record(snapshot) : nil
                 guard !Task.isCancelled else { return }
                 self.scanComparison = comparison
                 self.scanComparisonError = nil
@@ -543,6 +654,7 @@ public final class AppViewModel {
                 self.scanComparison = nil
                 self.scanComparisonError = "The scan comparison could not be saved."
             }
+            self.developerScanned = true
             self.allScannedItems = scannedItems
             let validIDs = Set(self.selectableItems.map(\.id))
             self.selectedIDs = self.selectedIDs.intersection(validIDs)
@@ -590,20 +702,6 @@ public final class AppViewModel {
         }
     }
 
-    public func resetDefaults() {
-        activeShieldWindowDays = 7
-        safeSweepMinimumStaleDays = 30
-        includeGlobalCaches = true
-        maxWorkspaceDepth = 6
-        gitGCMinimumMB = 60
-        menuBarAlertThresholdGB = 15.0
-        lowDiskWarningThresholdGB = 35.0
-        deletionMode = .moveToTrash
-        updateSource = UpdateService.defaultGitHubRepo
-        autoCheckForUpdates = true
-        startScan()
-    }
-
     // MARK: - Launch at Login & Updates
 
     public func setLaunchAtLogin(_ enabled: Bool) {
@@ -627,6 +725,7 @@ public final class AppViewModel {
 
     public func checkForUpdates(navigateToSettings: Bool = false) {
         if navigateToSettings {
+            showAbout = true
             sidebarDestination = .settings
         }
         updateStatus = .checking
@@ -634,7 +733,7 @@ public final class AppViewModel {
         Task {
             let result = await updateService.checkForUpdates(source: source)
             self.updateStatus = result
-            if case .updateAvailable(let release, _) = result {
+            if case .updateAvailable(let release, _) = result, self.statusBanner == nil, !self.isCleaning {
                 self.statusBanner = StatusBannerState(
                     title: "Husk \(release.version) is available",
                     subtitle: release.releaseNotes.isEmpty ? "Ready to install and relaunch in-place." : release.releaseNotes,
@@ -695,69 +794,69 @@ public final class AppViewModel {
     // MARK: - Selection & Execution
 
     public func toggleSelection(for item: CleanupItem) {
+        guard item.isSelectable, !isScanning else { return }
+        if item.actionKind.isToolCommand {
+            selectedIDs = [item.id]
+            openDryRunPreview()
+            return
+        }
         if selectedIDs.contains(item.id) {
             selectedIDs.remove(item.id)
         } else {
-            selectItem(item)
+            selectItems([item], startingWith: selectedIDs)
         }
     }
 
-    private func selectItem(_ item: CleanupItem) {
-        if let worktreePath = item.containingWorktreePath {
-            if let parent = worktreeItems.first(where: { $0.path == worktreePath }) {
-                selectedIDs.remove(parent.id)
+    func selectItems(_ items: some Sequence<CleanupItem>, startingWith selection: Set<String>) {
+        var updatedSelection = selection.subtracting(toolCommandItems.map(\.id))
+        for item in items where item.isSelectable && !item.actionKind.isToolCommand {
+            if let worktreePath = item.containingWorktreePath {
+                if let parent = worktreeItems.first(where: { $0.path == worktreePath }) {
+                    updatedSelection.remove(parent.id)
+                }
+            } else if let artifacts = item.worktreeArtifacts {
+                updatedSelection.subtract(artifacts.map(\.id))
             }
-        } else if let artifacts = item.worktreeArtifacts {
-            selectedIDs.subtract(artifacts.map(\.id))
+            updatedSelection.insert(item.id)
         }
-        selectedIDs.insert(item.id)
+        selectedIDs = updatedSelection
     }
 
     public func applySafeSweepSelection(andPreview: Bool = false) {
-        let eligible = safeSweepItems
+        guard developerEnabled, sidebarDestination.isDeveloper, !isScanning else { return }
+        let eligible = filteredItems.filter { $0.isEligibleForSafeSweep(minimumStaleDays: safeSweepMinimumStaleDays) }
         selectedIDs = Set(eligible.map(\.id))
-        if andPreview && !eligible.isEmpty {
-            openDryRunPreview()
-        } else if eligible.isEmpty {
-            statusBanner = StatusBannerState(
-                title: "No Stale Safe-Sweep Artifacts Found",
-                subtitle: "All Tier 1 project artifacts were modified within the last \(safeSweepMinimumStaleDays) days or are protected.",
-                isSuccess: true,
-                undoableSession: nil
-            )
+        if andPreview && !eligible.isEmpty { openDryRunPreview() }
+        if eligible.isEmpty {
+            statusBanner = .init(title: "Nothing to sweep", subtitle: "No eligible build folders in this view.", isSuccess: true)
         }
     }
 
     public func selectVisibleSafeItems() {
-        let safeInView = filteredItems.filter {
-            !$0.protection.isShielded && $0.effectiveSafetyTier != .protectedManual
-        }
-        for item in safeInView {
-            selectItem(item)
-        }
-    }
-
-    public func selectAllItems(matching filter: (CleanupItem) -> Bool) {
-        let matching = items.filter(filter)
-        selectedIDs = Set(matching.map(\.id))
+        applySafeSweepSelection()
     }
 
     public func clearSelection() {
         selectedIDs.removeAll()
+        activeDryRunManifest = nil
+        isShowingDryRunPreview = false
     }
 
     public func openDryRunPreview() {
         let targets = selectedItems
-        guard !targets.isEmpty, !isCleaning, !updateInstallPhase.isInProgress else { return }
+        guard sidebarDestination.isDeveloper, !targets.isEmpty, historyIssue == nil, !isScanning, !isCleaning, !updateInstallPhase.isInProgress else { return }
         let executor = makeExecutor()
         activeDryRunManifest = executor.buildDryRunManifest(items: targets, mode: deletionMode)
         isShowingDryRunPreview = true
     }
 
     public func executeConfirmedCleanup(dryRunOnly: Bool = false, allowIrreversibleToolTasks: Bool = false) {
-        guard let manifest = activeDryRunManifest, !manifest.items.isEmpty,
+        guard let manifest = activeDryRunManifest, !manifest.items.isEmpty, historyIssue == nil,
+              !isScanning,
               !isCleaning, !updateInstallPhase.isInProgress else { return }
 
+        let isMac = manifest.items.first?.appEvidence != nil
+        guard manifest.items == (isMac ? mac.targets : selectedItems) else { clearSelection(); return }
         let executor = makeExecutor()
         let roots = workspaceRoots
         isShowingDryRunPreview = false
@@ -769,7 +868,7 @@ public final class AppViewModel {
         Task {
             defer {
                 isCleaning = false
-                if !dryRunOnly { startScan() }
+                if !isMac && !dryRunOnly && sidebarDestination.isDeveloper && historyIssue == nil { startScan() }
             }
             do {
                 let session = try await Task.detached(priority: .userInitiated) {
@@ -781,9 +880,14 @@ public final class AppViewModel {
                         allowIrreversibleToolTasks: allowIrreversibleToolTasks
                     )
                 }.value
-                auditSessions = auditStore.loadSessions()
+                reloadHistory()
                 refreshDiskSpace()
 
+                if isMac {
+                    mac.report = nil
+                    mac.reset()
+                    receipt = session
+                }
                 let failures = session.items.filter { $0.errorDescription != nil }
                 let successCount = session.items.count - failures.count
                 if !dryRunOnly {
@@ -796,6 +900,7 @@ public final class AppViewModel {
                     ? failures.first?.errorDescription ?? "No items were processed."
                     : "\(successCount) item(s) · \(session.storageSummary)" +
                         (failures.isEmpty ? "" : " · \(failures.count) skipped. See History for details.")
+                if isMac { return }
                 statusBanner = StatusBannerState(
                     title: dryRunOnly ? "Dry-Run Logged" : (successCount > 0 ? "Cleanup Finished" : "Cleanup Blocked"),
                     subtitle: subtitle,
@@ -803,12 +908,14 @@ public final class AppViewModel {
                     undoableSession: dryRunOnly ? nil : session
                 )
             } catch {
+                invalidateResults()
+                reloadHistory()
                 statusBanner = StatusBannerState(title: "Cleanup Error", subtitle: error.localizedDescription, isSuccess: false)
             }
         }
     }
 
-    public func undoCleanupSession(_ session: CleanupSessionRecord) {
+    public func undoCleanupSession(_ session: CleanupSessionRecord, only itemID: String? = nil) {
         guard !isCleaning, !updateInstallPhase.isInProgress else { return }
         let executor = makeExecutor()
         isCleaning = true
@@ -819,13 +926,15 @@ public final class AppViewModel {
         Task {
             defer {
                 isCleaning = false
-                startScan()
+                receipt = nil
+                invalidateResults()
+                refreshDiskSpace()
             }
             do {
                 let updated = try await Task.detached(priority: .userInitiated) {
-                    try executor.undoSession(session)
+                    try executor.undoSession(session, only: itemID)
                 }.value
-                auditSessions = auditStore.loadSessions()
+                reloadHistory()
                 let restoredCount = updated.items.filter(\.isRestored).count - session.items.filter(\.isRestored).count
                 statusBanner = StatusBannerState(
                     title: "Restored \(restoredCount) item(s)",
@@ -838,10 +947,19 @@ public final class AppViewModel {
         }
     }
 
+    private func reloadHistory() {
+        do {
+            auditSessions = try auditStore.readSessions()
+            historyIssue = nil
+        } catch {
+            historyIssue = "History could not be read. The original log has been preserved. Cleanup is paused."
+        }
+    }
+
     // MARK: - Rebuild Commands & Clipboard
 
     public func copyRebuildCommand(for item: CleanupItem) {
-        let cmd = item.rebuildCommand ?? item.actionKind.displayCommandString ?? "cd \"\(item.path.path)\""
+        guard let cmd = item.rebuildCommand ?? item.actionKind.displayCommandString else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
         statusBanner = StatusBannerState(
@@ -876,16 +994,22 @@ public final class AppViewModel {
         panel.prompt = "Add Folder"
 
         if panel.runModal() == .OK {
+            let previousCount = workspaceRoots.count
             for url in panel.urls {
                 addWorkspaceRoot(url)
             }
-            startScan()
+            if sidebarDestination.isDeveloper && workspaceRoots.count > previousCount { startScan() }
         }
     }
 
     public func addWorkspaceRoot(_ url: URL) {
         let standardized = url.standardizedFileURL
+        guard !SafetyInspector().isForbiddenPath(standardized), !SafetyInspector.isSymbolicLink(at: standardized) else {
+            statusBanner = .init(title: "Protected folder", subtitle: "Choose a project folder outside personal and system locations.", isSuccess: false)
+            return
+        }
         guard !workspaceRoots.contains(standardized) else { return }
+        invalidateResults()
         workspaceRoots.append(standardized)
         persistWorkspaceRoots()
     }
@@ -894,7 +1018,8 @@ public final class AppViewModel {
         let standardized = url.standardizedFileURL
         workspaceRoots.removeAll { $0.standardizedFileURL == standardized }
         persistWorkspaceRoots()
-        startScan()
+        invalidateResults()
+        if sidebarDestination.isDeveloper { startScan() }
     }
 
     public func revealInFinder(_ url: URL) {
@@ -922,7 +1047,8 @@ public final class AppViewModel {
 
     private func makeExecutor() -> CleanupExecutor {
         let inspector = SafetyInspector(activeShieldWindowDays: activeShieldWindowDays)
-        return CleanupExecutor(safetyInspector: inspector, auditStore: auditStore)
+        return CleanupExecutor(safetyInspector: inspector, auditStore: auditStore, excludedPaths: ignoredPaths,
+                               appLookup: { InstalledApps.presence($0) })
     }
 
     private func persistWorkspaceRoots() {
@@ -931,13 +1057,10 @@ public final class AppViewModel {
     }
 
     private static func loadPersistedWorkspaceRoots() -> [URL] {
-        if let saved = UserDefaults.standard.stringArray(forKey: Keys.savedRoots), !saved.isEmpty {
-            let urls = saved.map { URL(fileURLWithPath: $0).standardizedFileURL }
-            let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
-            if !existing.isEmpty {
-                return existing
-            }
+        let defaults = UserDefaults.standard
+        if let saved = defaults.stringArray(forKey: Keys.savedRoots) {
+            return saved.map { URL(fileURLWithPath: $0).standardizedFileURL }
         }
-        return CleanupRuleRegistry.defaultWorkspaceRoots()
+        return []
     }
 }

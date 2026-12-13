@@ -7,8 +7,8 @@ cd "$PROJECT_ROOT"
 
 CONFIG="release"
 RUN_AFTER_BUILD=false
-VERSION="${HUSK_VERSION:-1.0.6}"
-BUILD_NUMBER="${HUSK_BUILD_NUMBER:-7}"
+VERSION="${HUSK_VERSION:-2.0.0}"
+BUILD_NUMBER="${HUSK_BUILD_NUMBER:-8}"
 
 for arg in "$@"; do
   case "$arg" in

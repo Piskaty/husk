@@ -1,254 +1,165 @@
 import SwiftUI
 import DevCleanerCore
 
-public struct StorageHeroCard: View {
-    @Bindable var viewModel: AppViewModel
-    @ViewState private var hoveredCategory: CleanupCategory? = nil
+extension Color {
+    static let huskInk = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.35, green: 0.88, blue: 0.76, alpha: 1)
+            : NSColor(srgbRed: 0.015, green: 0.43, blue: 0.37, alpha: 1)
+    })
+    static let huskAccent = Color(red: 0.02, green: 0.47, blue: 0.40)
+    static let segments: [Color] = [
+        .huskAccent, Color(red: 0.21, green: 0.39, blue: 0.81),
+        Color(red: 0.52, green: 0.30, blue: 0.77), Color(red: 0.75, green: 0.30, blue: 0.28),
+        Color(red: 0.62, green: 0.39, blue: 0.06), Color(red: 0.37, green: 0.43, blue: 0.50)
+    ]
+}
 
-    public init(viewModel: AppViewModel) {
-        self.viewModel = viewModel
+struct PageTitle: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+    var body: some View {
+        Text(title).font(.system(size: 20, weight: .semibold)).tracking(-0.4)
+            .accessibilityAddTraits(.isHeader)
     }
+}
 
-    private struct BarSegment: Identifiable {
-        let category: CleanupCategory
-        let bytes: Int64
-        let itemCount: Int
-        let percentage: Double
-
-        var id: CleanupCategory { category }
-
-        var shortName: String {
-            switch category {
-            case .projectArtifacts: return "Projects"
-            case .packageCaches: return "Caches"
-            case .xcodeClutter: return "Xcode"
-            case .containersAndAI: return "AI & Docker"
+/// A stack of elliptical paths with a different tilt and radius at each depth.
+struct HuskOrbit: View {
+    @Environment(\.colorScheme) private var scheme
+    var diameter: CGFloat = 172
+    var variant: Variant = .full
+    enum Variant { case full, separated, done }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var lifted = false
+    var body: some View {
+        Canvas { context, size in
+            let dark = scheme == .dark
+            let unit = size.width / 224
+            context.scaleBy(x: unit, y: unit)
+            context.translateBy(x: 112, y: 108)
+            var shadow = context
+            shadow.translateBy(x: 0, y: 94)
+            shadow.scaleBy(x: 1, y: 0.145)
+            shadow.fill(Path(ellipseIn: CGRect(x: -92, y: -92, width: 184, height: 184)),
+                with: .radialGradient(Gradient(colors: [.black.opacity(dark ? 0.5 : 0.16), .clear]),
+                                      center: .zero, startRadius: 0, endRadius: 92))
+            context.fill(Path(ellipseIn: CGRect(x: -110, y: -110, width: 220, height: 220)),
+                         with: .radialGradient(Gradient(colors: [Color.mint.opacity(0.13), .clear]),
+                                               center: .zero, startRadius: 18, endRadius: 109))
+            context.rotate(by: .degrees(-29))
+            for layer in 0..<2 {
+                if layer == 1 {
+                    let ball = Path(ellipseIn: CGRect(x: -32, y: -32, width: 64, height: 64))
+                    context.fill(ball, with: .radialGradient(
+                        Gradient(colors: [Color(red: 0.91, green: 1, blue: 0.96),
+                                          Color(red: 0.39, green: 0.96, blue: 0.77),
+                                          Color(red: 0.07, green: 0.73, blue: 0.60),
+                                          Color(red: 0.01, green: 0.33, blue: 0.35)]),
+                        center: CGPoint(x: -7, y: -19), startRadius: 0, endRadius: 53))
+                }
+                for n in 0..<44 {
+                    if variant == .separated && (15...28).contains(n) { continue }
+                    if variant == .done && (8...35).contains(n) { continue }
+                    let t = CGFloat(n) / 43
+                    let a = t * .pi
+                    let radius = 26 + 49 * sin(a)
+                    var ring = Path()
+                    for point in 0...80 {
+                        let phase = (CGFloat(point) / 80 + CGFloat(layer)) * .pi
+                        let wave = cos(phase)
+                        let x = (t - 0.5) * 157 + 35 * sin(phase) * (1 - 0.33 * sin(a)) + 15 * wave * cos(a)
+                        let y = radius * wave + 7 * sin(a * 2)
+                        let p = CGPoint(x: x, y: y)
+                        if point == 0 { ring.move(to: p) } else { ring.addLine(to: p) }
+                    }
+                    var pen = context
+                    pen.opacity = (layer == 0 ? 0.33 : 0.94) * (0.50 + abs(cos(a)) * 0.50)
+                    let ink = dark ? Color(red: 0.64, green: 0.89, blue: 1) : Color(red: 0.02, green: 0.19, blue: 0.26)
+                    pen.stroke(ring, with: .linearGradient(Gradient(colors: [
+                        ink, Color(red: 0.05, green: 0.72, blue: 0.61), ink
+                    ]), startPoint: CGPoint(x: -72, y: -26), endPoint: CGPoint(x: 84, y: 39)),
+                        lineWidth: 0.72 + pow(abs(cos(a)), 4) * 1.15)
+                }
             }
         }
+        .frame(width: diameter, height: diameter)
+        .scaleEffect(lifted ? 1.035 : 1)
+        .rotationEffect(.degrees(lifted ? 4 : 0))
+        .onHover { inside in
+            guard !reduceMotion else { return }
+            withAnimation(.easeOut(duration: 0.34)) { lifted = inside }
+        }
+        .accessibilityHidden(true)
     }
+}
 
-    public var body: some View {
-        let visibleBytes = viewModel.filteredItems.reduce(0) { $0 + $1.allocatedSizeBytes }
-        let segments = computeSegments()
+struct StorageSegment: Identifiable {
+    let id: String
+    let label: String
+    let bytes: Int64
+    let action: () -> Void
+    var summary: String { "\(label) · \(ByteFormatting.string(from: bytes))" }
+}
 
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(viewModel.sidebarDestination.title)
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(.primary)
+struct StorageHeroCard: View {
+    let segments: [StorageSegment]
+    let caption: String
+    @ViewState private var hovered: String?
 
-                        Text(ByteFormatting.string(from: visibleBytes))
-                            .font(.system(size: 20, weight: .light))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-                    }
-
-                    Text(subtitleLine)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.tertiary)
-                }
-
-                Spacer()
-
-                HStack(spacing: 8) {
-                    if viewModel.safeSweepTotalBytes > 0 {
-                        Button {
-                            viewModel.applySafeSweepSelection(andPreview: true)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 11))
-                                Text("Safe Sweep")
-                                Text(viewModel.formattedSafeSweepBytes)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
-                            .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(viewModel.isScanning)
-                        .help("Select \(viewModel.safeSweepItems.count) rebuildable artifacts inactive for \(viewModel.safeSweepMinimumStaleDays)+ days")
-                    }
-
-                    Button {
-                        viewModel.startScan()
-                    } label: {
-                        Group {
-                            if viewModel.isScanning {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 12, weight: .medium))
-                            }
-                        }
-                        .frame(width: 20, height: 18)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(viewModel.isScanning)
-                    .help("Rescan")
-                }
-            }
-
-            // Colorful Segmented Storage Bar with Adaptive Inline Labels & Hover Inspection
-            VStack(alignment: .leading, spacing: 6) {
-                GeometryReader { geo in
-                    let gap: CGFloat = 2
-                    let totalGaps = CGFloat(max(0, segments.count - 1)) * gap
-                    let usableWidth = max(1, geo.size.width - totalGaps)
-                    let minSliver: CGFloat = 10
-                    let reservedMinWidth = CGFloat(segments.count) * minSliver
-                    let flexibleWidth = max(0, usableWidth - reservedMinWidth)
-                    let totalBytes = max(1, Double(viewModel.totalFoundBytes))
-
-                    if segments.isEmpty {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.primary.opacity(0.06))
-                    } else {
-                        HStack(spacing: gap) {
-                            ForEach(segments) { segment in
-                                let width = minSliver + flexibleWidth * (Double(segment.bytes) / totalBytes)
-                                let isHovered = hoveredCategory == segment.category
-                                let isActiveFilter = viewModel.sidebarDestination == .category(segment.category)
-                                let baseColor = DevCleanerTheme.categoryColor(segment.category)
-                                let sizeStr = ByteFormatting.string(from: segment.bytes)
-                                let pctStr = segment.percentage < 0.1
-                                    ? "<0.1%"
-                                    : String(format: "%.1f%%", segment.percentage)
-
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(baseColor.opacity(isHovered || isActiveFilter ? 1.0 : 0.88))
-
-                                    // Adaptive inline label inside the colored area when there is room
-                                    if width >= 175 {
-                                        HStack(spacing: 5) {
-                                            Text(segment.category.title)
-                                                .font(.system(size: 11, weight: .semibold))
-                                                .lineLimit(1)
-                                            Text(sizeStr)
-                                                .font(.system(size: 11, weight: .medium))
-                                                .opacity(0.85)
-                                                .monospacedDigit()
-                                                .lineLimit(1)
-                                        }
-                                        .foregroundStyle(Color.white)
-                                        .padding(.horizontal, 8)
-                                    } else if width >= 96 {
-                                        HStack(spacing: 4) {
-                                            Text(segment.shortName)
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                                .lineLimit(1)
-                                            Text(sizeStr)
-                                                .font(.system(size: 10.5, weight: .medium))
-                                                .opacity(0.85)
-                                                .monospacedDigit()
-                                                .lineLimit(1)
-                                        }
-                                        .foregroundStyle(Color.white)
-                                        .padding(.horizontal, 6)
-                                    } else if width >= 54 {
-                                        Text(sizeStr)
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundStyle(Color.white)
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 4)
-                                    }
-                                }
+    var body: some View {
+        let total = segments.reduce(Int64.zero) { $0 + $1.bytes }
+        VStack(alignment: .leading, spacing: 7) {
+            GeometryReader { geo in
+                let available = max(0, geo.size.width - CGFloat(segments.count - 1) * 3)
+                HStack(spacing: 3) {
+                    ForEach(Array(segments.enumerated()), id: \.element.id) { index, segment in
+                        let width = available * CGFloat(segment.bytes) / CGFloat(max(total, 1))
+                        Button(action: segment.action) {
+                            RoundedRectangle(cornerRadius: min(6, width / 2), style: .continuous)
+                                .fill(Color.segments[index % Color.segments.count])
                                 .frame(width: width, height: 26)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder(
-                                            Color.white.opacity(isActiveFilter ? 0.65 : (isHovered ? 0.35 : 0.0)),
-                                            lineWidth: isActiveFilter ? 1.5 : 1.0
-                                        )
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .onHover { hovering in
-                                    withAnimation(.easeOut(duration: 0.12)) {
-                                        hoveredCategory = hovering ? segment.category : (hoveredCategory == segment.category ? nil : hoveredCategory)
+                                .overlay {
+                                    ViewThatFits(in: .horizontal) {
+                                        Text(segment.label).font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(.white).fixedSize().padding(.horizontal, 8)
+                                        Color.clear
                                     }
                                 }
-                                .onTapGesture {
-                                    withAnimation(.snappy(duration: 0.18)) {
-                                        if viewModel.sidebarDestination == .category(segment.category) {
-                                            viewModel.sidebarDestination = .allJunk
-                                        } else {
-                                            viewModel.sidebarDestination = .category(segment.category)
-                                        }
-                                    }
-                                }
-                                .help("\(segment.category.title) — \(sizeStr) (\(pctStr), \(segment.itemCount) items) · Click to filter")
-                            }
+                                .clipped()
+                                .opacity(hovered == nil || hovered == segment.id ? 1 : 0.72)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(segment.summary)
+                        .help(segment.summary)
+                        .onHover { inside in
+                            if inside { hovered = segment.id } else if hovered == segment.id { hovered = nil }
                         }
                     }
                 }
-                .frame(height: 26)
-
-                // Instant hover callout bar for small segments (or subtle legend when hovering)
-                if let hovered = hoveredCategory,
-                   let seg = segments.first(where: { $0.category == hovered }) {
-                    let pctStr = seg.percentage < 0.1 ? "<0.1%" : String(format: "%.1f%%", seg.percentage)
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(DevCleanerTheme.categoryColor(seg.category))
-                            .frame(width: 7, height: 7)
-                        Text(seg.category.title)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.primary)
-                        Text("·")
-                            .foregroundStyle(.tertiary)
-                        Text("\(ByteFormatting.string(from: seg.bytes)) (\(pctStr))")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                        Text("· \(seg.itemCount) \(seg.itemCount == 1 ? "item" : "items")")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                        Spacer()
-                        Text("Click segment to filter")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .transition(.opacity)
-                }
             }
+            .frame(height: 26)
+            Text(segments.first { $0.id == hovered }?.summary ?? caption)
+                .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).monospacedDigit()
+                .frame(height: 16)
         }
     }
+}
 
-    private func computeSegments() -> [BarSegment] {
-        let total = max(1, Double(viewModel.totalFoundBytes))
-        return CleanupCategory.allCases.compactMap { category in
-            let matching = viewModel.items.filter { $0.category == category }
-            let bytes = matching.reduce(0) { $0 + $1.allocatedSizeBytes }
-            guard bytes > 0 else { return nil }
-            let pct = (Double(bytes) / total) * 100.0
-            return BarSegment(
-                category: category,
-                bytes: bytes,
-                itemCount: matching.count,
-                percentage: pct
-            )
-        }
-    }
-
-    private var subtitleLine: String {
-        var parts: [String] = ["\(viewModel.filteredItems.count) items"]
-        if viewModel.shieldedItems.count > 0 {
-            parts.append("\(viewModel.shieldedItems.count) active protected")
-        }
-        if viewModel.dormantCloneItems.count > 0 {
-            parts.append("\(viewModel.dormantCloneItems.count) dormant")
-        }
-        if viewModel.diskSpace.freeBytes > 0 {
-            parts.append("\(viewModel.diskSpace.formattedFree) free on disk")
-        }
-        return parts.joined(separator: " · ")
+struct ScanningView: View {
+    let model: AppViewModel
+    var body: some View {
+        VStack(spacing: 14) {
+            HuskOrbit()
+            HStack(spacing: 9) {
+                ProgressView().controlSize(.small)
+                Text(model.checkingMac ? "Checking app files…" : "Checking developer files…").font(.title2.weight(.semibold))
+            }
+            Text(model.scanProgressText).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            if !model.checkingMac && model.discoveredDuringScanCount > 0 {
+                Text("\(model.discoveredDuringScanCount) found").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Button("Stop", action: model.stopScan).controlSize(.large).padding(.top, 6)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

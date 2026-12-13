@@ -778,6 +778,7 @@ struct DevCleanerCoreTests {
         let releases = ChangelogRelease.parse(content)
         let current = try #require(SemanticVersion(string: "1.0.6"))
         let previous = try #require(SemanticVersion(string: "1.0.2"))
+        #expect(releases.first?.id == "2.0.0")
         #expect(releases.map(\.id).suffix(7) == ["1.0.6", "1.0.5", "1.0.4", "1.0.3", "1.0.2", "1.0.1", "1.0.0"])
         #expect(ChangelogRelease.whatsNew(in: releases, current: current, previous: previous).map(\.id)
                 == ["1.0.6", "1.0.5", "1.0.4", "1.0.3"])
@@ -872,6 +873,313 @@ struct DevCleanerCoreTests {
     }
 
     // MARK: - Helpers
+
+    @Test("Main checkouts protect SwiftPM settings and tracked files even after review")
+    func protectsTrackedProjectContents() async throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let root = box.workspaceRoot.appendingPathComponent("Notes")
+        try writeDummyFile(at: root.appendingPathComponent("Package.swift"))
+        try writeDummyFile(at: root.appendingPathComponent(".swiftpm/configuration/mirrors.json"))
+        try writeDummyFile(at: root.appendingPathComponent(".gitignore"), content: ".build/\n")
+        try writeDummyFile(at: root.appendingPathComponent(".build/output"))
+        func git(_ args: [String]) throws {
+            try CommandRunner.run("/usr/bin/git", arguments: ["-C", root.path, "-c", "user.name=Husk",
+                "-c", "user.email=husk@example.invalid", "-c", "commit.gpgsign=false"] + args, timeout: 5)
+        }
+        try git(["init"])
+        try git(["add", "."])
+        try git(["commit", "-m", "Settings"])
+        let config = ScanConfiguration(workspaceRoots: [box.workspaceRoot], homeDirectory: box.fakeHomeRoot,
+                                       includeGlobalCaches: false, now: Date().addingTimeInterval(64 * 86400))
+        let scanner = APFSBlockScanner()
+        let items = await scanner.scan(configuration: config)
+        #expect(!items.contains { $0.path.lastPathComponent == ".swiftpm" })
+        let build = try #require(items.first { $0.path.lastPathComponent == ".build" })
+        #expect(build.isEligibleForSafeSweep())
+        try git(["add", "-f", ".build/output"])
+        try git(["commit", "-m", "Keep output"])
+        let rescanned = await scanner.scan(configuration: config)
+        #expect(!rescanned.contains { $0.path == build.path })
+        let executor = CleanupExecutor(safetyInspector: .init(homeDirectory: box.fakeHomeRoot),
+                                       auditStore: .init(storageDirectory: box.auditRoot), customTrashDirectory: box.trashRoot)
+        for dry in [true, false] {
+            let result = try executor.execute(items: [build], mode: .moveToTrash, dryRun: dry,
+                                              allowedWorkspaceRoots: [box.workspaceRoot])
+            #expect(result.items.first?.errorDescription != nil)
+        }
+        #expect(FileManager.default.fileExists(atPath: build.path.path))
+    }
+
+    @Test("Physical totals count shared links once and recompute for each subset")
+    func sharedAllocations() async throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let roots = ["A", "B"].map { box.workspaceRoot.appendingPathComponent($0) }
+        for root in roots {
+            try writeDummyFile(at: root.appendingPathComponent("Package.swift"))
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(".build"), withIntermediateDirectories: true)
+        }
+        let file = roots[0].appendingPathComponent(".build/one")
+        try writeDummyFile(at: file, sizeBytes: 262_144)
+        for root in roots {
+            try FileManager.default.linkItem(at: file, to: root.appendingPathComponent(".build/two"))
+        }
+        let items = await APFSBlockScanner().scan(configuration: .init(workspaceRoots: [box.workspaceRoot],
+            homeDirectory: box.fakeHomeRoot, includeGlobalCaches: false))
+        let bytes = APFSBlockScanner.measureDirectory(at: file).allocatedBytes
+        #expect(items.count == 2)
+        #expect(DryRunManifest(items: items, mode: .moveToTrash).totalBytes == bytes)
+        #expect(items.allSatisfy { DryRunManifest(items: [$0], mode: .moveToTrash).totalBytes == bytes })
+    }
+
+    // MARK: - App cleanup
+
+    @discardableResult
+    private func fixture(_ box: TestSandbox, _ name: String, days: Int = 50) throws -> URL {
+        let path = box.fakeHomeRoot.appendingPathComponent("Library/" + name)
+        try writeDummyFile(at: path, sizeBytes: 16_384, modificationDate: Date().addingTimeInterval(-Double(days) * 86400))
+        return path
+    }
+
+    private func executor(_ box: TestSandbox, presence: AppPresence = .notFound,
+                          excluded: [String] = []) -> CleanupExecutor {
+        CleanupExecutor(safetyInspector: .init(homeDirectory: box.fakeHomeRoot),
+                        auditStore: .init(storageDirectory: box.auditRoot),
+                        customTrashDirectory: box.trashRoot, excludedPaths: excluded, appLookup: { _ in presence })
+    }
+
+    @Test("Exact cache layouts distinguish local rebuilds, downloads and old logs")
+    func knownAppLayouts() throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        for file in ["Caches/com.colliderli.iina/thumb_cache/0123456789abcdef0123456789abcdef",
+                     "Caches/org.videolan.vlc/com.apple.metal/0/libraries.list",
+                     "Caches/org.videolan.vlc/com.apple.metal/0/libraries.data",
+                     "Caches/notion.id/Cache.db", "Caches/notion.id/fsCachedData/\(UUID().uuidString)",
+                     "Caches/Google/Chrome/Default/Cache/Cache_Data/index",
+                     "Caches/Google/Chrome/Default/Cache/Cache_Data/index-dir/the-real-index",
+                     "Caches/Google/Chrome/Default/Cache/Cache_Data/aaaaaaaaaaaaaaaa_0",
+                     "Logs/com.linear/main.old.log", "Logs/com.linear/main.log",
+                     "Logs/notion.id.other/main.old.log", "Application Support/notion.id/Cache.db"] {
+            try fixture(box, file)
+        }
+        let scanner = AppFileScanner(home: box.fakeHomeRoot) { _ in .installed }
+        let items = scanner.scan().items
+        #expect(items.count == 5)
+        #expect(Set(items.filter { $0.isEligibleForSafeSweep() }.map(\.projectName)) == ["IINA", "VLC"])
+        #expect(Set(items.filter { $0.appEvidence?.group == .downloads }.map(\.projectName)) == ["Notion", "Google Chrome"])
+        #expect(scanner.scan(includeLogs: false).items.count == 4)
+        #expect(scanner.scan(leftoversOnly: true).items.isEmpty)
+        #expect(scanner.scan(keptApps: ["com.linear"]).items.count == 4)
+        let old = AppFileScanner(home: box.fakeHomeRoot, minimumDays: 60) { _ in .installed }
+        #expect(old.scan().items.isEmpty)
+        let simulation = try executor(box, presence: .installed).execute(items: items, mode: .moveToTrash,
+                                                                        dryRun: true, allowedWorkspaceRoots: [])
+        #expect(simulation.totalBytesReclaimed == CleanupItem.total(items))
+        #expect(simulation.items.allSatisfy { $0.errorDescription == nil })
+        #expect(scanner.scan().items.count == 5)
+    }
+
+    @Test("Unrecognized children, links, recent changes and ambiguous owners are left alone")
+    func uncertainAppFiles() throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let fm = FileManager.default
+        let child = try fixture(box, "Caches/notion.id/Cache.db")
+        try fixture(box, "Caches/notion.id/Cache.db-wal")
+        let log = try fixture(box, "Logs/com.linear/main.old.log", days: 29)
+        try fixture(box, "Caches/Google/Chrome/Default/Cache/Cache_Data/index")
+        try fixture(box, "Caches/com.colliderli.iina/thumb_cache/original.jpg")
+        try fixture(box, "Caches/org.videolan.vlc/com.apple.metal/1/libraries.list")
+        try fixture(box, "Caches/org.videolan.vlc/com.apple.metal/1/libraries.data")
+        try fixture(box, "Caches/org.videolan.vlc/com.apple.metal/1/.hidden")
+        let scanner = AppFileScanner(home: box.fakeHomeRoot, minimumDays: 0) { _ in .notFound }
+        #expect(scanner.scan().items.count == 1)
+        for presence in [AppPresence.running, .uncertain] {
+            let protected = AppFileScanner(home: box.fakeHomeRoot) { _ in presence }.scan()
+            #expect(protected.items.isEmpty)
+            #expect(protected.protectedApps.contains("Notion"))
+        }
+        let excluded = AppFileScanner(home: box.fakeHomeRoot, excludedPaths: [child.path]) { _ in .notFound }
+        #expect(excluded.scan().items.isEmpty)
+        let rooted = AppFileScanner(home: box.fakeHomeRoot, protectedRoots: [child.deletingLastPathComponent()]) { _ in .notFound }
+        #expect(rooted.scan().items.isEmpty)
+        try fm.linkItem(at: child, to: box.fakeHomeRoot.appendingPathComponent("keep"))
+        let link = box.fakeHomeRoot.appendingPathComponent("Library/Logs/notion.id")
+        try fm.createSymbolicLink(at: link, withDestinationURL: log.deletingLastPathComponent())
+        let result = scanner.scan()
+        #expect(result.items.isEmpty)
+        #expect(!result.skipped.isEmpty)
+        #expect(fm.fileExists(atPath: child.path))
+    }
+
+    @Test("First-scan leftovers are manual and reinstall, exclusion or a child change vetoes a captured review")
+    func staleAppReview() throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let path = "Caches/com.colliderli.iina/thumb_cache/0123456789abcdef0123456789abcdef"
+        let file = try fixture(box, path)
+        let scanner = AppFileScanner(home: box.fakeHomeRoot) { _ in .notFound }
+        let item = try #require(scanner.scan(leftoversOnly: true).items.first)
+        #expect(item.appEvidence?.group == .leftovers)
+        #expect(!item.isEligibleForSafeSweep())
+        for blocked in [executor(box, presence: .installed), executor(box, presence: .running),
+                        executor(box, presence: .uncertain), executor(box, excluded: [file.path])] {
+            let result = try blocked.execute(items: [item], mode: .moveToTrash, allowedWorkspaceRoots: [])
+            #expect(result.items.first?.errorDescription != nil)
+        }
+        let legacy = try executor(box).execute(items: [item], mode: .permanentDelete, allowedWorkspaceRoots: [])
+        #expect(legacy.items.first?.errorDescription != nil)
+        try fixture(box, path, days: 45)
+        let stale = try executor(box).execute(items: [item], mode: .moveToTrash, allowedWorkspaceRoots: [])
+        #expect(stale.items.first?.errorDescription != nil)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test("Trash survives restart and restores one file at a time without overwriting a recreated path")
+    func restoreAppLeftovers() throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let log = try fixture(box, "Logs/notion.id/main.old.log")
+        let db = try fixture(box, "Caches/notion.id/Cache.db")
+        try fixture(box, "Caches/notion.id/Cache.db-wal")
+        let items = AppFileScanner(home: box.fakeHomeRoot) { _ in .notFound }.scan().items
+        #expect(items.count == 2)
+        let result = try executor(box).execute(items: items, mode: .moveToTrash, allowedWorkspaceRoots: [])
+        #expect(result.totalBytesMovedToTrash == CleanupItem.total(items))
+        #expect(result.totalBytesReclaimed == 0)
+        let fm = FileManager.default
+        #expect(!fm.fileExists(atPath: log.path))
+        #expect(!fm.fileExists(atPath: db.path))
+        let reopened = executor(box)
+        let record = try #require(try reopened.auditStore.readSessions().first)
+        #expect(record.restorableItemCount == 2)
+        let first = try reopened.undoSession(record, only: log.path)
+        #expect(first.restorableItemCount == 1)
+        #expect(fm.fileExists(atPath: log.path))
+        #expect(!fm.fileExists(atPath: db.path))
+        try writeDummyFile(at: db, content: "replacement")
+        let conflict = try reopened.undoSession(record)
+        #expect(conflict.restorableItemCount == 1)
+        #expect(conflict.items.contains { $0.restoreIssue != nil })
+        #expect(try String(contentsOf: db, encoding: .utf8) == "replacement")
+    }
+
+    @Test("An unreadable history index prevents moves and is never replaced")
+    func corruptHistoryIsPreserved() throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let file = try fixture(box, "Logs/com.linear/main.old.log")
+        let items = AppFileScanner(home: box.fakeHomeRoot) { _ in .notFound }.scan().items
+        let service = executor(box)
+        let index = service.auditStore.indexFileURL
+        try writeDummyFile(at: index, content: "unreadable")
+        #expect(throws: (any Error).self) {
+            _ = try service.execute(items: items, mode: .moveToTrash, allowedWorkspaceRoots: [])
+        }
+        #expect(try String(contentsOf: index, encoding: .utf8) == "unreadable")
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test("App and developer comparisons persist independently")
+    func separateProviders() async throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let store = ScanHistoryStore(storageDirectory: box.auditRoot)
+        func snapshot(_ provider: String) -> ScanSnapshot {
+            ScanSnapshot(scope: .init(configuration: .init(workspaceRoots: []), excludedPaths: [], provider: provider),
+                         startedAt: Date(), items: [])
+        }
+        #expect(try await store.record(snapshot("apps")) == nil)
+        #expect(try await store.record(snapshot("projects")) == nil)
+        #expect(try await store.record(snapshot("apps")) != nil)
+        #expect(try await store.record(snapshot("projects")) != nil)
+    }
+
+    @Test("Every app identifier requires an exact layout and rejects conflicting contents")
+    func appCatalog() throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let identifiers = AppFileScanner.supportedIdentifiers
+        for id in identifiers {
+            try fixture(box, "Caches/\(id)/Cache.db")
+            try fixture(box, "Caches/\(id)/Cache.db-wal")
+            try fixture(box, "Logs/\(id)/main.old.log")
+            try fixture(box, "Logs/\(id).helper/main.old.log")
+        }
+        let scanner = AppFileScanner(home: box.fakeHomeRoot) { _ in .notFound }
+        let report = scanner.scan()
+        #expect(report.items.count == identifiers.count * 2)
+        #expect(Set(report.items.compactMap { $0.appEvidence?.bundleID }) == Set(identifiers))
+        #expect(report.items.allSatisfy { $0.appEvidence?.group == .leftovers && !$0.isEligibleForSafeSweep() })
+        for id in identifiers { try fixture(box, "Caches/\(id)/saved-document") }
+        #expect(scanner.scan(includeLogs: false).items.isEmpty)
+    }
+
+    @Test("A Trash failure stops the batch and leaves the remaining files where they were")
+    func stopOnTrashFailure() throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let first = try fixture(box, "Logs/notion.id/main.old.log")
+        let second = try fixture(box, "Logs/com.linear/main.old.log")
+        let items = AppFileScanner(home: box.fakeHomeRoot) { _ in .notFound }.scan().items
+        let blocked = box.sandboxRoot.appendingPathComponent("blocked")
+        try writeDummyFile(at: blocked)
+        let service = CleanupExecutor(safetyInspector: .init(homeDirectory: box.fakeHomeRoot),
+                                      auditStore: .init(storageDirectory: box.auditRoot),
+                                      customTrashDirectory: blocked, appLookup: { _ in .notFound })
+        let session = try service.execute(items: items, mode: .moveToTrash, allowedWorkspaceRoots: [])
+        #expect(session.items.count == 2)
+        #expect(session.items.last?.errorDescription?.contains("stopped") == true)
+        #expect(session.totalBytesMovedToTrash == 0)
+        #expect(FileManager.default.fileExists(atPath: first.path))
+        #expect(FileManager.default.fileExists(atPath: second.path))
+        let saved = try #require(try service.auditStore.readSessions().first)
+        #expect(saved.items == session.items)
+    }
+
+    @Test("Simulator selection freezes only explicitly unavailable device IDs")
+    func unavailableSimulatorSelection() {
+        let valid = UUID().uuidString
+        let json = """
+        {"devices":{"runtime":[
+          {"udid":"\(valid)","isAvailable":false},
+          {"udid":"\(UUID().uuidString)","isAvailable":true},
+          {"udid":"\(UUID().uuidString)"},
+          {"udid":"../other","isAvailable":false},
+          {"udid":"\(valid)","isAvailable":false}
+        ]}}
+        """
+        #expect(APFSBlockScanner.unavailableDevices(in: Data(json.utf8)) == [valid])
+        #expect(APFSBlockScanner.unavailableDevices(in: Data()) == [])
+    }
+
+    @Test("A new lock, a nested exclusion or a broken manifest vetoes a captured build folder")
+    func recheckProjectBoundary() async throws {
+        let box = try TestSandbox()
+        defer { box.cleanup() }
+        let project = box.workspaceRoot.appendingPathComponent("sample")
+        let manifest = project.appendingPathComponent("package.json")
+        let file = project.appendingPathComponent("node_modules/example/index.js")
+        try writeDummyFile(at: manifest)
+        try writeDummyFile(at: file)
+        let config = ScanConfiguration(workspaceRoots: [box.workspaceRoot], homeDirectory: box.fakeHomeRoot, includeGlobalCaches: false)
+        let items = await APFSBlockScanner().scan(configuration: config)
+        #expect(items.count == 1)
+        let excluded = try executor(box, excluded: [file.path]).execute(items: items, mode: .moveToTrash,
+                                                                          allowedWorkspaceRoots: [box.workspaceRoot])
+        #expect(excluded.items.first?.errorDescription != nil)
+        let lock = project.appendingPathComponent(".git/index.lock")
+        try writeDummyFile(at: lock)
+        let locked = try executor(box).execute(items: items, mode: .moveToTrash, allowedWorkspaceRoots: [box.workspaceRoot])
+        #expect(locked.items.first?.errorDescription != nil)
+        try FileManager.default.removeItem(at: project.appendingPathComponent(".git"))
+        try FileManager.default.removeItem(at: manifest)
+        let missing = try executor(box).execute(items: items, mode: .moveToTrash, allowedWorkspaceRoots: [box.workspaceRoot])
+        #expect(missing.items.first?.errorDescription != nil)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
 
     private func writeDummyFile(
         at fileURL: URL,

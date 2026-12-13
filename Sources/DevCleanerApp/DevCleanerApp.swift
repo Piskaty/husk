@@ -17,26 +17,28 @@ public struct DevCleanerApp: App {
     public init() {}
 
     public var body: some Scene {
-        WindowGroup("Husk", id: "main-workspace") {
+        Window("Husk", id: "main-workspace") {
             MainWorkspaceView(viewModel: viewModel)
-                .frame(minWidth: 1040, minHeight: 680)
+                .frame(minWidth: 980, minHeight: 640)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1180, height: 760)
+        .defaultSize(width: 1080, height: 710)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
                     viewModel.checkForUpdates(navigateToSettings: true)
                 }
 
+                .disabled(busy)
                 Button("Changelog") {
                     viewModel.sidebarDestination = .changelog
                 }
 
+                .disabled(busy)
                 Button("Settings…") {
                     viewModel.sidebarDestination = .settings
                 }
-                .keyboardShortcut(",", modifiers: [.command])
+                .keyboardShortcut(",", modifiers: [.command]).disabled(busy)
 
                 Divider()
             }
@@ -49,53 +51,40 @@ public struct DevCleanerApp: App {
                 }
                 .keyboardShortcut("k", modifiers: [.command])
 
-                Button("1-Click Safe Sweep (30d+ Inactive)") {
-                    viewModel.applySafeSweepSelection(andPreview: true)
+                .disabled(busy)
+
+                Button("Scan Again") { viewModel.scanCurrent() }
+                    .keyboardShortcut("r")
+                    .disabled(busy || viewModel.isScanning)
+                Button("Find") { viewModel.focusSearch += 1 }
+                    .keyboardShortcut("f")
+                    .disabled(busy)
+                if viewModel.developerEnabled && viewModel.sidebarDestination.isDeveloper {
+                    Divider()
+                    Button("Add Workspace Folder…") { viewModel.promptToAddWorkspaceRoot() }
+                        .keyboardShortcut("o", modifiers: [.command, .shift]).disabled(busy)
+                    Button("Review Suggested Files (\(viewModel.safeSweepMinimumStaleDays)d+)") {
+                        viewModel.applySafeSweepSelection(andPreview: true)
+                    }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(busy)
+                    Button("Review Selection…") { viewModel.openDryRunPreview() }
+                        .keyboardShortcut("d", modifiers: [.command, .shift])
+                        .disabled(busy || viewModel.selectedIDs.isEmpty)
+                    Button("Select Safe Files in View") { viewModel.selectVisibleSafeItems() }
+                        .keyboardShortcut("a", modifiers: [.command, .shift]).disabled(busy)
+                    Button("Clear Selection") { viewModel.clearSelection() }
+                        .keyboardShortcut(.escape, modifiers: []).disabled(busy)
                 }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
-
-                Button("Preview Dry-Run Manifest…") {
-                    viewModel.openDryRunPreview()
-                }
-                .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(viewModel.selectedItems.isEmpty)
-
-                Divider()
-
-                Button("Rescan Workspaces & Caches") {
-                    viewModel.startScan()
-                }
-                .keyboardShortcut("r", modifiers: [.command])
-
-                Button("Add Workspace Folder…") {
-                    viewModel.promptToAddWorkspaceRoot()
-                }
-                .keyboardShortcut("o", modifiers: [.command, .shift])
-
-                Divider()
-
-                Button("Select All Unshielded in View") {
-                    viewModel.selectVisibleSafeItems()
-                }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
-
-                Button("Clear Selection") {
-                    viewModel.clearSelection()
-                }
-                .keyboardShortcut(.escape, modifiers: [])
             }
         }
 
-        MenuBarExtra {
+        MenuBarExtra("Husk", systemImage: "internaldrive", isInserted: $viewModel.menuBarEnabled) {
             MenuBarPopoverView(viewModel: viewModel)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: viewModel.isLowDiskSpace ? "externaldrive.badge.exclamationmark" : "externaldrive.fill.badge.checkmark")
-                if viewModel.totalFoundBytes > 0 {
-                    Text(viewModel.needsMenuBarAttention ? "• \(viewModel.formattedTotalFoundBytes)" : viewModel.formattedTotalFoundBytes)
-                }
-            }
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private var busy: Bool {
+        viewModel.isCleaning || viewModel.updateInstallPhase.isInProgress ||
+        viewModel.isShowingDryRunPreview || viewModel.isShowingWhatsNew
     }
 }

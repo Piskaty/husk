@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.0 — 2026-12-13
+
+- Husk now opens with one Scan button. Review old app caches and archived logs by app before moving anything.
+- App Leftovers finds files from supported apps your Mac can no longer locate. Nothing here is preselected. Use Always Keep to exclude an app or path.
+- File cleanup always uses Trash. Restore a single item or a whole cleanup from History while the files are still there. The permanent deletion setting has been retired.
+- Developer keeps project scans, worktrees, Docker storage and tool commands together. Existing settings carry over. On a new install, turn on Show Developer in Settings.
+- Navigate with the arrow keys, toggle files with Space and select a range with Shift and the arrow keys. Changing filters clears the developer selection. Review each irreversible command separately.
+- Husk skips tracked build files, SwiftPM configuration and excluded descendants. Shared file allocations count once per selection.
+
 ## 1.0.6 — 2026-11-21
 
 - Expand a linked worktree to review and clean its build folders individually. Husk protects tracked files and skips any build folder that contains a Git checkout.

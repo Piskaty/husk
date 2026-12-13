@@ -20,22 +20,24 @@ public struct AuditLogStore: Sendable {
     }
 
     public func loadSessions() -> [CleanupSessionRecord] {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: indexFileURL.path),
-              let data = try? Data(contentsOf: indexFileURL) else {
-            return []
-        }
+        (try? readSessions()) ?? []
+    }
+
+    /// Retain the original index if another version wrote it or it became unreadable.
+    public func readSessions() throws -> [CleanupSessionRecord] {
+        if let error = SafetyInspector.pathComponentError(for: indexFileURL) { throw error }
+        guard FileManager.default.fileExists(atPath: indexFileURL.path) else { return [] }
+        let data = try Data(contentsOf: indexFileURL)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let sessions = (try? decoder.decode([CleanupSessionRecord].self, from: data)) ?? []
+        let sessions = try decoder.decode([CleanupSessionRecord].self, from: data)
         return sessions.sorted(by: { $0.timestamp > $1.timestamp })
     }
 
     public func recordSession(_ session: CleanupSessionRecord) throws {
         let fm = FileManager.default
-        try fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-
-        var existing = loadSessions()
+        var existing = try readSessions()
+        try fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         existing.removeAll { $0.id == session.id }
         existing.insert(session, at: 0)
 
@@ -47,6 +49,7 @@ public struct AuditLogStore: Sendable {
 
         // Write human-readable Markdown audit log
         let mdURL = storageDirectory.appendingPathComponent("session-\(session.id.uuidString.prefix(8)).md")
+        if let error = SafetyInspector.pathComponentError(for: mdURL) { throw error }
         let mdContent = Self.renderMarkdown(for: session)
         try mdContent.write(to: mdURL, atomically: true, encoding: .utf8)
     }
@@ -71,6 +74,8 @@ public struct AuditLogStore: Sendable {
             let status: String
             if let err = item.errorDescription {
                 status = "Error: \(err)"
+            } else if let issue = item.restoreIssue {
+                status = issue
             } else if item.isRestored {
                 status = "Restored to original path"
             } else if let trashed = item.trashedPath {

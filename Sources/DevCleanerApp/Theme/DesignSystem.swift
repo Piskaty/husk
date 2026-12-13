@@ -5,7 +5,7 @@ import DevCleanerCore
 /// Binds directly to the `SwiftUI.State<Value>` propertyWrapper struct rather than the `SwiftUIMacros.StateMacro` macro overload.
 public typealias ViewState<Value> = SwiftUI.State<Value>
 
-/// Translucent desktop-blending backdrop (`NSVisualEffectView`) so native SwiftUI `.glassEffect(...)` surfaces refract live light and depth.
+/// Subtle native window backdrop behind the sidebar.
 public struct LiquidGlassWindowBackdrop: NSViewRepresentable {
     public var material: NSVisualEffectView.Material
     public var blendingMode: NSVisualEffectView.BlendingMode
@@ -36,6 +36,7 @@ public struct LiquidGlassWindowBackdrop: NSViewRepresentable {
 public enum DevCleanerTheme {
     public static func categoryColor(_ category: CleanupCategory) -> Color {
         switch category {
+        case .appFiles: return safeGreen
         case .projectArtifacts:
             return Color(red: 0.23, green: 0.55, blue: 0.96) // Cobalt Blue
         case .packageCaches:

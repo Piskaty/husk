@@ -141,175 +141,26 @@ public struct CommandPaletteView: View {
     }
 
     private var filteredActions: [PaletteAction] {
-        var list: [PaletteAction] = [
-            PaletteAction(
-                id: "cmd.safe_sweep",
-                title: "Safe Sweep (30d+ Inactive Projects)",
-                subtitle: "Select rebuildable artifacts in inactive repos",
-                systemImage: "sparkles",
-                badgeText: viewModel.formattedSafeSweepBytes,
-                perform: { viewModel.applySafeSweepSelection(andPreview: true) }
-            ),
-            PaletteAction(
-                id: "cmd.select_merged_worktrees",
-                title: "Select Merged & Clean Git Worktrees",
-                subtitle: "Linked worktrees already merged into main with zero uncommitted changes",
-                systemImage: "arrow.triangle.branch",
-                badgeText: ByteFormatting.string(
-                    from: viewModel.safeMergedWorktreeItems.reduce(0) { $0 + $1.allocatedSizeBytes }
-                ),
-                perform: {
-                    viewModel.sidebarDestination = .worktrees
-                    let ids = Set(viewModel.safeMergedWorktreeItems.map(\.id))
-                    viewModel.selectedIDs = ids
-                }
-            ),
-            PaletteAction(
-                id: "cmd.select_dormant_clones",
-                title: "Select Dormant & Read-Only Clones",
-                subtitle: "Untouched repos (120d+) and read-only clones (0 local commits)",
-                systemImage: "moon.zzz",
-                badgeText: ByteFormatting.string(from: viewModel.dormantCloneTotalBytes),
-                perform: {
-                    viewModel.sidebarDestination = .dormantClones
-                    viewModel.selectAllItems { $0.protection.isDormantOrOrphaned && $0.category == .projectArtifacts }
-                }
-            ),
-            PaletteAction(
-                id: "cmd.select_tool_tasks",
-                title: "View Native Tool Subcommand Tasks",
-                subtitle: "git gc packfiles, simctl unavailable devices, brew cleanup",
-                systemImage: "terminal",
-                badgeText: ByteFormatting.string(from: viewModel.toolCommandTotalBytes),
-                perform: {
-                    viewModel.sidebarDestination = .toolCleaners
-                }
-            ),
-            PaletteAction(
-                id: "cmd.select_stale_node_modules",
-                title: "Select Unshielded node_modules",
-                subtitle: "All non-active node_modules folders",
-                systemImage: "folder",
-                badgeText: ByteFormatting.string(
-                    from: viewModel.items
-                        .filter { $0.ruleId == "node.node_modules" && !$0.protection.isShielded }
-                        .reduce(0) { $0 + $1.allocatedSizeBytes }
-                ),
-                perform: {
-                    viewModel.sidebarDestination = .category(.projectArtifacts)
-                    viewModel.selectAllItems { $0.ruleId == "node.node_modules" && !$0.protection.isShielded }
-                }
-            ),
-            PaletteAction(
-                id: "cmd.select_rust_targets",
-                title: "Select Unshielded Rust target/",
-                subtitle: "All non-active Cargo target folders",
-                systemImage: "folder",
-                badgeText: ByteFormatting.string(
-                    from: viewModel.items
-                        .filter { $0.ruleId == "rust.target" && !$0.protection.isShielded }
-                        .reduce(0) { $0 + $1.allocatedSizeBytes }
-                ),
-                perform: {
-                    viewModel.sidebarDestination = .category(.projectArtifacts)
-                    viewModel.selectAllItems { $0.ruleId == "rust.target" && !$0.protection.isShielded }
-                }
-            ),
-            PaletteAction(
-                id: "cmd.select_package_caches",
-                title: "Select Global Package Caches",
-                subtitle: "bun, pnpm, npm, cargo, uv, pip, Homebrew",
-                systemImage: "shippingbox",
-                badgeText: ByteFormatting.string(from: viewModel.bytes(for: .packageCaches)),
-                perform: {
-                    viewModel.sidebarDestination = .category(.packageCaches)
-                    viewModel.selectAllItems { $0.category == .packageCaches }
-                }
-            ),
-            PaletteAction(
-                id: "cmd.preview_dry_run",
-                title: "Review & Move Selected to Trash…",
-                subtitle: "Open confirmation sheet",
-                systemImage: "trash",
-                badgeText: viewModel.selectedItems.isEmpty ? nil : viewModel.formattedSelectedBytes,
-                perform: { viewModel.openDryRunPreview() }
-            ),
-            PaletteAction(
-                id: "cmd.open_audit_log",
-                title: "View History & Restore from Trash",
-                subtitle: "Open cleanup history and rebuild scripts",
-                systemImage: "clock.arrow.circlepath",
-                badgeText: nil,
-                perform: { viewModel.sidebarDestination = .auditHistory }
-            ),
-            PaletteAction(
-                id: "cmd.clear_selection",
-                title: "Clear Selection",
-                subtitle: "Deselect all items",
-                systemImage: "xmark",
-                badgeText: nil,
-                perform: { viewModel.clearSelection() }
-            ),
-            PaletteAction(
-                id: "cmd.rescan",
-                title: "Rescan",
-                subtitle: "Refresh disk scan",
-                systemImage: "arrow.clockwise",
-                badgeText: nil,
-                perform: { viewModel.startScan() }
-            ),
-            PaletteAction(
-                id: "cmd.open_settings",
-                title: "Open Settings…",
-                subtitle: "Safety thresholds, exclusions, menu bar alerts, and updates",
-                systemImage: "gearshape",
-                badgeText: "⌘,",
-                perform: { viewModel.sidebarDestination = .settings }
-            ),
-            PaletteAction(
-                id: "cmd.check_updates",
-                title: "Check for Updates…",
-                subtitle: "Check GitHub Releases or website feed for a newer version of Husk",
-                systemImage: "arrow.triangle.2.circlepath",
-                badgeText: "v\(UpdateService.currentAppVersion)",
-                perform: { viewModel.checkForUpdates(navigateToSettings: true) }
-            )
-        ]
-
-        if let undoable = viewModel.auditSessions.first(where: { $0.restorableItemCount > 0 }) {
-            list.insert(
-                PaletteAction(
-                    id: "cmd.undo_last",
-                    title: "Undo Last Cleanup",
-                    subtitle: "Restore \(undoable.restorableItemCount) items from Trash",
-                    systemImage: "arrow.uturn.backward",
-                    badgeText: nil,
-                    perform: { viewModel.undoCleanupSession(undoable) }
-                ),
-                at: 1
-            )
+        var list = [PaletteAction]()
+        func add(_ id: String, _ title: String, _ detail: String, _ image: String, action: @escaping () -> Void) {
+            list.append(.init(id: id, title: title, subtitle: detail, systemImage: image, badgeText: nil, perform: action))
         }
-
-        for item in viewModel.items.prefix(50) {
-            let isSelected = viewModel.selectedIDs.contains(item.id)
-            list.append(
-                PaletteAction(
-                    id: "item.\(item.id)",
-                    title: "\(isSelected ? "✓ " : "")\(item.projectName) / \(item.title)",
-                    subtitle: item.displayPath,
-                    systemImage: "folder",
-                    badgeText: item.formattedSize,
-                    perform: { viewModel.toggleSelection(for: item) }
-                )
-            )
+        if viewModel.isScanning {
+            add("stop", "Stop Scan", "Discard partial results", "stop", action: viewModel.stopScan)
+        } else {
+            add("scan", "Scan", viewModel.sidebarDestination.isDeveloper ? "Developer files" : "App files", "arrow.clockwise", action: viewModel.scanCurrent)
         }
-
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else {
-            return Array(list.prefix(12))
+        if viewModel.sidebarDestination.isDeveloper && !viewModel.isScanning {
+            add("safe", "Review Safe Files", "At least \(viewModel.safeSweepMinimumStaleDays) days idle in this view", "sparkles") {
+                viewModel.applySafeSweepSelection(andPreview: true)
+            }
+            add("add", "Add Workspace Folder…", "Choose a project location", "folder.badge.plus", action: viewModel.promptToAddWorkspaceRoot)
         }
-        return list.filter {
-            $0.title.lowercased().contains(trimmed) || $0.subtitle.lowercased().contains(trimmed)
+        var pages: [SidebarDestination] = [.cleanup, .leftovers, .auditHistory, .settings, .changelog]
+        if viewModel.developerEnabled { pages += [.allJunk, .worktrees, .toolCleaners, .dockerStorage, .scanChanges] }
+        for page in pages {
+            add(page.id, page.title, page.subtitle, page.systemImage) { viewModel.sidebarDestination = page }
         }
+        return list.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.subtitle.localizedCaseInsensitiveContains(query) }
     }
 }

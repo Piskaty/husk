@@ -2,13 +2,15 @@ import Foundation
 
 public struct ScanSnapshot: Codable, Equatable, Sendable {
     public struct Scope: Codable, Equatable, Sendable {
+        let provider: String?
         let workspacePaths: [String]
         let excludedPaths: [String]
         let includeGlobalCaches: Bool
         let maxWorkspaceDepth: Int
         let gitGCMinimumBytes: Int64
 
-        public init(configuration: ScanConfiguration, excludedPaths: [String]) {
+        public init(configuration: ScanConfiguration, excludedPaths: [String], provider: String = "developer-v2") {
+            self.provider = provider
             workspacePaths = Set(configuration.workspaceRoots.map(SafetyInspector.platformPath)).sorted()
             self.excludedPaths = Set(excludedPaths).sorted()
             includeGlobalCaches = configuration.includeGlobalCaches
@@ -28,7 +30,7 @@ public struct ScanSnapshot: Codable, Equatable, Sendable {
         init(_ item: CleanupItem) {
             id = item.id
             let projectRoot = item.worktree.map { URL(fileURLWithPath: $0.mainRepoPath) } ?? item.projectRootPath
-            projectID = projectRoot.map(SafetyInspector.platformPath)
+            projectID = item.appEvidence?.bundleID ?? projectRoot.map(SafetyInspector.platformPath)
                 ?? "cache:\(item.category.rawValue):\(item.projectName)"
             projectName = item.projectName
             title = item.title
@@ -102,10 +104,12 @@ public actor ScanHistoryStore {
 
     public func record(_ snapshot: ScanSnapshot) throws -> ScanComparison? {
         try Task.checkCancellation()
-        let history = (try? Data(contentsOf: fileURL))
-            .flatMap { try? JSONDecoder().decode([ScanSnapshot].self, from: $0) } ?? []
-        let previous = history.first.flatMap { $0.scope == snapshot.scope ? $0 : nil }
-        let updated = [snapshot] + [previous].compactMap { $0 }
+        if let error = SafetyInspector.pathComponentError(for: fileURL) { throw error }
+        let history = FileManager.default.fileExists(atPath: fileURL.path)
+            ? try JSONDecoder().decode([ScanSnapshot].self, from: Data(contentsOf: fileURL)) : []
+        let previous = history.first { $0.scope == snapshot.scope }
+        let other = history.filter { $0.scope != snapshot.scope }.prefix(6)
+        let updated = [snapshot] + [previous].compactMap { $0 } + Array(other)
         let data = try JSONEncoder().encode(updated)
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Task.checkCancellation()

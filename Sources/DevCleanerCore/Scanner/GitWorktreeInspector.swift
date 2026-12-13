@@ -16,7 +16,8 @@ public enum GitWorktreeInspector {
         workspaceRoot: URL,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         activeShieldWindowDays: Int = 7,
-        now: Date = Date()
+        now: Date = Date(),
+        exclusions: PathExclusions = .init([])
     ) -> [CleanupItem] {
         let fm = FileManager.default
         let standardizedMain = mainRepoDir.standardizedFileURL
@@ -24,7 +25,8 @@ public enum GitWorktreeInspector {
 
         // O(1) fast path: skip repos that have no .git/worktrees metadata directory
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: worktreesMetaDir.path, isDirectory: &isDir),
+        guard SafetyInspector.pathComponentError(for: worktreesMetaDir) == nil,
+              fm.fileExists(atPath: worktreesMetaDir.path, isDirectory: &isDir),
               isDir.boolValue,
               let metaEntries = try? fm.contentsOfDirectory(atPath: worktreesMetaDir.path),
               !metaEntries.isEmpty else {
@@ -43,13 +45,17 @@ public enum GitWorktreeInspector {
 
         let repoDisplayName = formatRepoName(repoDir: standardizedMain, workspaceRoot: workspaceRoot)
         let homePath = homeDirectory.standardizedFileURL.path
+        let inspector = SafetyInspector(homeDirectory: homeDirectory)
+        var addedPrune = false
         var results: [CleanupItem] = []
 
         for (index, entry) in entries.enumerated() {
             // Index 0 is always the main worktree; also double-check canonical path
             if index == 0 || entry.isBare { continue }
             let worktreeURL = URL(fileURLWithPath: entry.path).standardizedFileURL
-            if worktreeURL.path == standardizedMain.path { continue }
+            guard !Task.isCancelled, worktreeURL.path != standardizedMain.path,
+                  !exclusions.overlaps(worktreeURL), !inspector.isForbiddenPath(worktreeURL),
+                  SafetyInspector.pathComponentError(for: worktreeURL) == nil else { continue }
 
             let branchDisplay = entry.branchName ?? (entry.headSHA.map { String($0.prefix(7)) } ?? "detached")
             let folderLabel = worktreeURL.lastPathComponent
@@ -57,7 +63,9 @@ public enum GitWorktreeInspector {
 
             let existsOnDisk = fm.fileExists(atPath: worktreeURL.path)
             if entry.isPrunable || !existsOnDisk {
-                guard entry.isPrunable, !entry.isLocked else { continue }
+                guard entry.isPrunable, !entry.isLocked, !addedPrune, exclusions.isEmpty,
+                      entries.filter({ $0.isPrunable && !$0.isLocked }).count == 1 else { continue }
+                addedPrune = true
                 let metaMetrics = APFSBlockScanner.measureDirectory(at: worktreesMetaDir)
                 let sizeBytes = max(Int64(4096), metaMetrics.allocatedBytes)
                 let metadata = WorktreeMetadata(
@@ -90,7 +98,7 @@ public enum GitWorktreeInspector {
                         fileCount: max(1, metaMetrics.fileCount),
                         lastModified: metaMetrics.latestModificationDate,
                         protection: protection,
-                        regenerateHint: "Directory already deleted; cleans stale metadata via 'git worktree prune'",
+                        regenerateHint: "Prunes all eligible stale worktree registrations in this repository.",
                         rebuildCommand: nil,
                         actionKind: .toolCommand(
                             executable: "/usr/bin/git",
@@ -132,27 +140,25 @@ public enum GitWorktreeInspector {
                 isPrunable: false
             )
 
-            let baseTier: SafetyTier = (entry.isLocked || !isMerged) ? .protectedManual : .safeRebuildable
+            let baseTier: SafetyTier = (entry.isLocked || !isMerged || !metrics.inspection.complete) ? .protectedManual : .safeRebuildable
             let shortWorktreePath = worktreeURL.path.hasPrefix(homePath)
                 ? "~" + worktreeURL.path.dropFirst(homePath.count)
                 : worktreeURL.path
-            let shortMainPath = standardizedMain.path.hasPrefix(homePath)
-                ? "~" + standardizedMain.path.dropFirst(homePath.count)
-                : standardizedMain.path
-
             let rebuildCmd: String? = entry.branchName.map { branch in
-                "git -C \(shellQuote(shortMainPath)) worktree add \(shellQuote(shortWorktreePath)) \(branch)"
+                "git -C \(SafetyInspector.shellArgument(standardizedMain.path)) worktree add \(SafetyInspector.shellArgument(worktreeURL.path)) \(SafetyInspector.shellArgument(branch))"
             }
 
             let hint: String
-            if entry.isLocked {
+            if !metrics.inspection.complete {
+                hint = "The worktree contains a link or couldn’t be fully checked."
+            } else if entry.isLocked {
                 hint = "Locked git worktree; unlock with 'git worktree unlock' before removing"
             } else if isDirty {
                 hint = "Contains modified, untracked, or ignored files. Save or move them before removing."
             } else if !isMerged {
                 hint = "Contains commits not merged into main HEAD; review branch '\(branchDisplay)' before removing"
             } else {
-                hint = "Merged & clean git worktree; safely removed via 'git worktree remove'"
+                hint = "Removes this entire checkout. The branch stays in the main repository."
             }
 
             results.append(
@@ -183,6 +189,14 @@ public enum GitWorktreeInspector {
         }
 
         return results
+    }
+
+    static func canPrune(_ path: URL, from main: URL) -> Bool {
+        guard let output = runGit(in: main, arguments: ["worktree", "list", "--porcelain", "-z"]) else { return false }
+        let stale = parsePorcelain(output).dropFirst().filter { $0.isPrunable && !$0.isLocked }
+        return stale.count == 1 && stale.first.map {
+            SafetyInspector.platformPath(URL(fileURLWithPath: $0.path)) == SafetyInspector.platformPath(path)
+        } == true
     }
 
     static func canRemove(_ worktreeURL: URL, from mainRepo: URL) -> Bool {
@@ -265,7 +279,7 @@ public enum GitWorktreeInspector {
         runGit(in: mainRepo, arguments: ["merge-base", "--is-ancestor", sha, "HEAD"]) != nil
     }
 
-    private static func hasIndexLock(at worktree: URL) -> Bool {
+    static func hasIndexLock(at worktree: URL) -> Bool {
         guard let path = runGit(in: worktree, arguments: ["rev-parse", "--path-format=absolute", "--git-path", "index.lock"]),
               path.hasPrefix("/") else { return true }
         return FileManager.default.fileExists(atPath: path.hasSuffix("\n") ? String(path.dropLast()) : path)
@@ -288,9 +302,5 @@ public enum GitWorktreeInspector {
             return repoDir.lastPathComponent
         }
         return "\(components.first!) / \(components.last!)"
-    }
-
-    private static func shellQuote(_ value: String) -> String {
-        value.contains(" ") ? "\"\(value)\"" : value
     }
 }

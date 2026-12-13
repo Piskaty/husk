@@ -8,171 +8,145 @@ public struct SettingsView: View {
         self.viewModel = viewModel
     }
 
+    private enum Pane: String, CaseIterable { case general = "General", developer = "Developer", about = "About" }
+    @ViewState private var pane = Pane.general
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            // Header (aligned at 44pt top offset to match sidebar and other detail views)
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Settings")
-                        .font(.system(size: 20, weight: .semibold))
-                    Text("Configure safety thresholds, scan scope, exclusions, menu bar alerts, and updates")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.tertiary)
-                }
-
+        VStack(alignment: .leading, spacing: 22) {
+            HStack {
+                PageTitle("Settings")
                 Spacer()
-
-                Button("Restore Defaults") {
-                    viewModel.resetDefaults()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            Divider().opacity(0.45)
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 18) {
-                    updatesSection
-                    safetySection
-                    scanningSection
-                    exclusionsSection
-                    alertsAndSystemSection
-                }
-                .padding(.bottom, 28)
-            }
+                Picker("Settings", selection: $pane) {
+                    ForEach(Pane.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            }.frame(height: 27)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    switch pane {
+                    case .general: general
+                    case .developer: developer
+                    case .about: about
+                    }
+                }.padding(.vertical, 9).padding(.bottom, 20)
+            }.id(pane)
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 44)
+        .padding(.horizontal, 28).padding(.top, 44)
+        .onAppear { openAboutIfNeeded() }
+        .onChange(of: viewModel.showAbout) { openAboutIfNeeded() }
     }
 
-    // MARK: - 1. Updates & Release Feed
+    private func openAboutIfNeeded() {
+        if viewModel.showAbout { pane = .about; viewModel.showAbout = false }
+    }
 
-    private var updatesSection: some View {
-        settingsCard(title: "Updates & Release Channel", icon: "arrow.triangle.2.circlepath") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text("Husk \(UpdateService.currentAppVersion)")
-                                .font(.system(size: 13.5, weight: .semibold))
-                            SubtleTag(text: "Build \(UpdateService.currentBuildNumber)")
-                        }
-                        Text(updateStatusCaption)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                    }
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.system(size: 15, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Divider()
+            content()
+        }.toggleStyle(.switch).controlSize(.small)
+    }
 
-                    Spacer()
+    private func option(_ title: String, _ detail: String, _ value: Binding<Bool>) -> some View {
+        Toggle(isOn: value) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 13.5, weight: .medium))
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 
-                    HStack(spacing: 8) {
-                        if case .updateAvailable(let release, _) = viewModel.updateStatus {
-                            if viewModel.updateInstallPhase.isInProgress {
-                                HStack(spacing: 6) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text(viewModel.updateInstallPhase.label)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 8)
-                            } else {
-                                Button {
-                                    viewModel.openReleasePage(release)
-                                } label: {
-                                    Text("Release Notes")
-                                        .font(.system(size: 12))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+    @ViewBuilder private var general: some View {
+        section("Cleanup") {
+            option("Include archived logs", "Check old diagnostic logs alongside supported caches. Review them separately.", $viewModel.includeLogs)
+            option("Show Developer", "Add a workspace for projects, build files and developer tools.", $viewModel.developerEnabled)
+        }
+        section("Always Keep") {
+            ForEach(viewModel.keptApps.keys.sorted(), id: \.self) { id in
+                row(viewModel.keptApps[id] ?? id) { viewModel.keptApps.removeValue(forKey: id) }
+            }
+            ForEach(viewModel.ignoredPaths, id: \.self) { path in
+                row(path) { viewModel.removeIgnoredPath(path) }
+            }
+            HStack {
+                Text("Husk skips excluded apps and paths on every scan.").foregroundStyle(.secondary)
+                Spacer()
+                Button("Exclude Folder…", action: viewModel.promptToAddIgnoredPath)
+            }
+        }
+        section("On this Mac") {
+            option("Show Husk in the menu bar", "See available space and reopen Husk.", $viewModel.menuBarEnabled)
+            option("Open at login", "Launch Husk without starting a scan.",
+                   Binding(get: { viewModel.launchAtLoginEnabled }, set: viewModel.setLaunchAtLogin))
+            Stepper("Suggest Storage Settings below \(Int(viewModel.lowDiskWarningThresholdGB)) GB free",
+                    value: $viewModel.lowDiskWarningThresholdGB, in: 5...200, step: 5)
+        }
+    }
 
-                                if release.canInstallInApp {
-                                    Button {
-                                        viewModel.installUpdateAndRelaunch(release)
-                                    } label: {
-                                        Label("Update & Relaunch (\(release.version))", systemImage: "arrow.down.circle.fill")
-                                            .font(.system(size: 12, weight: .medium))
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                    .disabled(viewModel.isCleaning)
-                                }
-                            }
-                        }
+    private func row(_ title: String, remove: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title).truncationMode(.middle).lineLimit(1).help(title)
+            Spacer()
+            Button("Remove", action: remove).accessibilityLabel("Remove \(title) from this list")
+        }
+    }
 
-                        Button {
-                            viewModel.checkForUpdates()
-                        } label: {
-                            HStack(spacing: 5) {
-                                if viewModel.updateStatus == .checking {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 11))
-                                }
-                                Text(viewModel.updateStatus == .checking ? "Checking…" : "Check for Updates")
-                                    .font(.system(size: 12, weight: .medium))
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(viewModel.updateStatus == .checking || viewModel.updateInstallPhase.isInProgress)
+    @ViewBuilder private var developer: some View {
+        section("Workspace folders") {
+            ForEach(viewModel.workspaceRoots, id: \.self) { url in
+                row(url.path) { viewModel.removeWorkspaceRoot(url) }
+            }
+            HStack {
+                Text("Choose folders containing your projects.").foregroundStyle(.secondary)
+                Spacer()
+                Button("Add Folder…", action: viewModel.promptToAddWorkspaceRoot)
+            }
+            option("Include developer caches", "Check package managers, Xcode and other known tools.", $viewModel.includeGlobalCaches)
+            Stepper("Search up to \(viewModel.maxWorkspaceDepth) folders deep", value: $viewModel.maxWorkspaceDepth, in: 2...12)
+        }
+        section("Project protection") {
+            Stepper("Protect projects active in the last \(viewModel.activeShieldWindowDays) days",
+                    value: $viewModel.activeShieldWindowDays, in: 1...90)
+            Stepper("Suggest rebuildable files after \(viewModel.safeSweepMinimumStaleDays) days",
+                    value: $viewModel.safeSweepMinimumStaleDays, in: 1...365)
+            Stepper("Offer Git maintenance above \(viewModel.gitGCMinimumMB) MB", value: $viewModel.gitGCMinimumMB, in: 10...2000, step: 10)
+            Text("These settings apply only to Developer. App cleanup always requires 30 days of inactivity.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var about: some View {
+        HStack(spacing: 12) {
+            Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 64, height: 64)
+            VStack(alignment: .leading, spacing: 3) {
+                PageTitle("Husk \(UpdateService.currentAppVersion)")
+                Text("Technical preview · Build \(UpdateService.currentBuildNumber)").foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Release Notes") { viewModel.sidebarDestination = .changelog }
+        }
+        section("Updates") {
+            HStack {
+                Text(updateStatusCaption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Check for Updates") { viewModel.checkForUpdates() }
+                    .disabled(viewModel.updateStatus == .checking || viewModel.updateInstallPhase.isInProgress)
+            }
+            if case .updateAvailable(let release, _) = viewModel.updateStatus {
+                Text(release.releaseNotes).lineLimit(6)
+                HStack {
+                    Button("View Release") { viewModel.openReleasePage(release) }
+                    if viewModel.updateInstallPhase.isInProgress {
+                        ProgressView()
+                        Text(viewModel.updateInstallPhase.label)
+                    } else if release.canInstallInApp {
+                        Button("Update & Relaunch") { viewModel.installUpdateAndRelaunch(release) }.buttonStyle(.borderedProminent)
                     }
                 }
-
-                if case .updateAvailable(let release, _) = viewModel.updateStatus,
-                   !release.releaseNotes.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Release Notes — \(release.version)")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Text(release.releaseNotes)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(6)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
-                }
-
-                Divider().opacity(0.35)
-
-                settingsRow(
-                    title: "Automatically check for updates on launch",
-                    subtitle: "Queries GitHub Releases or your website manifest in the background"
-                ) {
-                    Toggle("", isOn: $viewModel.autoCheckForUpdates)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                }
-
-                Divider().opacity(0.35)
-
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Update Feed (GitHub Repo or Website JSON URL)")
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text("Use GitHub Releases or an HTTPS manifest. In-app installs require a signed Husk ZIP.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    Spacer()
-
-                    TextField("Piskaty/husk or https://...", text: $viewModel.updateSource)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .frame(width: 260)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.primary.opacity(0.05))
-                        )
-                }
+            }
+            option("Check for updates at launch", "Husk checks the release feed when it opens.", $viewModel.autoCheckForUpdates)
+            DisclosureGroup("Update source") {
+                TextField("GitHub repository or HTTPS feed", text: $viewModel.updateSource)
+                Text("In-app installation requires a signed Husk ZIP.").foregroundStyle(.secondary)
             }
         }
     }
@@ -192,276 +166,4 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 2. Safety & Protection Thresholds
-
-    private var safetySection: some View {
-        settingsCard(title: "Safety & Protection", icon: "shield") {
-            VStack(alignment: .leading, spacing: 12) {
-                settingsRow(
-                    title: "Active-Project Shield Window",
-                    subtitle: "Repositories with commits or edits inside this window are marked Active and protected"
-                ) {
-                    Picker("", selection: $viewModel.activeShieldWindowDays) {
-                        Text("3 days").tag(3)
-                        Text("7 days (Recommended)").tag(7)
-                        Text("14 days").tag(14)
-                        Text("30 days").tag(30)
-                    }
-                    .labelsHidden()
-                    .frame(width: 175)
-                    .onChange(of: viewModel.activeShieldWindowDays) { _, _ in
-                        viewModel.startScan()
-                    }
-                }
-
-                Divider().opacity(0.35)
-
-                settingsRow(
-                    title: "Safe Sweep Inactivity Threshold",
-                    subtitle: "Minimum age before Tier 1 rebuildable artifacts are included in 1-Click Safe Sweep"
-                ) {
-                    Picker("", selection: $viewModel.safeSweepMinimumStaleDays) {
-                        Text("14 days").tag(14)
-                        Text("30 days (Recommended)").tag(30)
-                        Text("60 days").tag(60)
-                        Text("90 days").tag(90)
-                    }
-                    .labelsHidden()
-                    .frame(width: 175)
-                }
-
-                Divider().opacity(0.35)
-
-                settingsRow(
-                    title: "Default Cleanup Action",
-                    subtitle: "Trash-first relocation allows 1-click Undo from History or Finder"
-                ) {
-                    Picker("", selection: $viewModel.deletionMode) {
-                        ForEach(DeletionMode.allCases) { mode in
-                            Text(mode.shortTitle).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 175)
-                }
-            }
-        }
-    }
-
-    // MARK: - 3. Scanning & Scope
-
-    private var scanningSection: some View {
-        settingsCard(title: "Scanning & Scope", icon: "magnifyingglass") {
-            VStack(alignment: .leading, spacing: 12) {
-                settingsRow(
-                    title: "Scan Global Package & Developer Caches",
-                    subtitle: "Include bun, pnpm, npm, cargo, uv, pip, Homebrew, Xcode DerivedData, and AI caches"
-                ) {
-                    Toggle("", isOn: $viewModel.includeGlobalCaches)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .onChange(of: viewModel.includeGlobalCaches) { _, _ in
-                            viewModel.startScan()
-                        }
-                }
-
-                Divider().opacity(0.35)
-
-                settingsRow(
-                    title: "Workspace Directory Traversal Depth",
-                    subtitle: "How many subfolder levels deep Husk searches inside each workspace root"
-                ) {
-                    Picker("", selection: $viewModel.maxWorkspaceDepth) {
-                        Text("4 levels").tag(4)
-                        Text("6 levels (Default)").tag(6)
-                        Text("8 levels").tag(8)
-                        Text("10 levels").tag(10)
-                    }
-                    .labelsHidden()
-                    .frame(width: 175)
-                    .onChange(of: viewModel.maxWorkspaceDepth) { _, _ in
-                        viewModel.startScan()
-                    }
-                }
-
-                Divider().opacity(0.35)
-
-                settingsRow(
-                    title: "Git Packfile (git gc) Suggestion Threshold",
-                    subtitle: "Suggest non-destructive 'git gc --prune=now' when .git/objects exceeds this size"
-                ) {
-                    Picker("", selection: $viewModel.gitGCMinimumMB) {
-                        Text("30 MB").tag(30)
-                        Text("60 MB (Default)").tag(60)
-                        Text("150 MB").tag(150)
-                        Text("500 MB").tag(500)
-                    }
-                    .labelsHidden()
-                    .frame(width: 175)
-                    .onChange(of: viewModel.gitGCMinimumMB) { _, _ in
-                        viewModel.startScan()
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 4. Excluded / Pinned Projects
-
-    private var exclusionsSection: some View {
-        settingsCard(title: "Excluded Folders & Pinned Projects", icon: "pin") {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Husk completely hides and never cleans items inside excluded folders.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Add Excluded Folder…") {
-                        viewModel.promptToAddIgnoredPath()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if viewModel.ignoredPaths.isEmpty {
-                    Text("No excluded paths configured. You can also right-click any item row to exclude it.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.tertiary)
-                        .padding(.vertical, 4)
-                } else {
-                    VStack(spacing: 4) {
-                        ForEach(viewModel.ignoredPaths, id: \.self) { path in
-                            HStack(spacing: 8) {
-                                Image(systemName: "folder.badge.minus")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                Text(path)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
-                                Button("Remove") {
-                                    viewModel.removeIgnoredPath(path)
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - 5. Menu Bar & Disk Space Alerts
-
-    private var alertsAndSystemSection: some View {
-        settingsCard(title: "Menu Bar & Disk Space Alerts", icon: "menubar.rectangle") {
-            VStack(alignment: .leading, spacing: 12) {
-                settingsRow(
-                    title: "Launch Husk at Login",
-                    subtitle: "Keep the Husk menu bar monitor available when signing in to macOS"
-                ) {
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { viewModel.launchAtLoginEnabled },
-                            set: { viewModel.setLaunchAtLogin($0) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                }
-
-                Divider().opacity(0.35)
-
-                settingsRow(
-                    title: "Dev Husks Menu Bar Alert Threshold",
-                    subtitle: "Show an attention dot in the menu bar when total reclaimable space exceeds this amount"
-                ) {
-                    Picker("", selection: $viewModel.menuBarAlertThresholdGB) {
-                        Text("10 GB").tag(10.0)
-                        Text("15 GB (Default)").tag(15.0)
-                        Text("25 GB").tag(25.0)
-                        Text("50 GB").tag(50.0)
-                    }
-                    .labelsHidden()
-                    .frame(width: 175)
-                }
-
-                Divider().opacity(0.35)
-
-                settingsRow(
-                    title: "Low Mac Free Disk Space Warning",
-                    subtitle: "Warn in the menu bar and footer when remaining APFS free space falls below this threshold"
-                ) {
-                    Picker("", selection: $viewModel.lowDiskWarningThresholdGB) {
-                        Text("20 GB").tag(20.0)
-                        Text("35 GB (Default)").tag(35.0)
-                        Text("50 GB").tag(50.0)
-                        Text("100 GB").tag(100.0)
-                    }
-                    .labelsHidden()
-                    .frame(width: 175)
-                }
-            }
-        }
-    }
-
-    // MARK: - Reusable Minimalist Liquid Glass Card
-
-    @ViewBuilder
-    private func settingsCard<Content: View>(
-        title: String,
-        icon: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 7) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-            }
-
-            content()
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.primary.opacity(0.035))
-        )
-    }
-
-    @ViewBuilder
-    private func settingsRow<Control: View>(
-        title: String,
-        subtitle: String,
-        @ViewBuilder control: () -> Control
-    ) -> some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.primary)
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-            }
-
-            Spacer()
-
-            control()
-        }
-    }
 }
